@@ -12,7 +12,7 @@ class Settings(BaseSettings):
     db_path: str = "/data/bot.db"
     tz: str = "UTC"
     default_language: str = "en"
-    enable_bist: bool = True
+    enable_bist: bool = False
     health_port: int = 8080
 
     crypto_scan_seconds: int = 60

@@ -33,7 +33,7 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
 )
-logger = logging.getLogger("panda-radar")
+logger = logging.getLogger("pulse-radar")
 
 BOT_COMMANDS = [
     BotCommand(command="radar", description="Autonomous Market Anomaly Radar / Anomali Radarı"),
@@ -49,7 +49,7 @@ async def _start_health_server(port: int) -> web.AppRunner:
     app = web.Application()
 
     async def health(_request: web.Request) -> web.Response:
-        return web.json_response({"status": "ok", "service": "panda-radar"})
+        return web.json_response({"status": "ok", "service": "pulse-radar"})
 
     app.router.add_get("/health", health)
     runner = web.AppRunner(app)

@@ -1,1 +1,1 @@
-"""Panda Price Bot - Smart Telegram Multi-Market Price Tracker."""
+"""PulseRadar - Autonomous Multi-Asset Market & Anomaly Radar for Telegram."""

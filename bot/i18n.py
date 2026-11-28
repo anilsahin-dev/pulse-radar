@@ -11,7 +11,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "btn_settings": "⚙️ Ayarlar",
         # Help / Welcome
         "help_text": (
-            "🐼 <b>Panda Radar — Otonom Piyasa & Anomali Asistanı</b>\n\n"
+            "📡 <b>PulseRadar — Otonom Piyasa & Anomali Asistanı</b>\n\n"
             "Hiçbir komut ezberlemene veya izleme listesi kurmana gerek yok:\n"
             "• <b>Otonom Radar:</b> Kripto (Top 40), ABD En Hacimliler (yeni IPO'lar dahil), Emtialar (Altın, Gümüş, Petrol, Doğalgaz, Bakır), BIST ve VIX'i tarar; gerçek anomali olduğunda otomatik haber verir.\n"
             "• <b>Tek / Çoklu Fiyat:</b> Doğrudan <code>btc</code>, <code>gram</code>, <code>brent</code>, <code>thyao</code> veya <code>btc eth sol</code> yaz.\n"
@@ -146,7 +146,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "btn_alerts": "🔔 My Alerts",
         "btn_settings": "⚙️ Settings",
         "help_text": (
-            "🐼 <b>Panda Radar — Autonomous Market & Anomaly Assistant</b>\n\n"
+            "📡 <b>PulseRadar — Autonomous Market & Anomaly Assistant</b>\n\n"
             "No commands to memorize, no watchlist required:\n"
             "• <b>Autonomous Radar:</b> Continuously scans Crypto (Top 40), US Most Actives (including hot IPOs), Commodities (Gold, Silver, Oil, NatGas, Copper), and VIX — alerting only on real statistical anomalies.\n"
             "• <b>Single / Multi Quote:</b> Just type <code>btc</code>, <code>gold</code>, <code>brent</code>, <code>nvda</code>, or <code>btc eth sol</code>.\n"

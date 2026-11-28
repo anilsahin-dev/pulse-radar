@@ -1,28 +1,28 @@
 services:
-  panda-price-bot:
+  pulse-radar:
     build:
       context: .
       dockerfile: Dockerfile
-    container_name: panda-price-bot
+    container_name: pulse-radar
     restart: unless-stopped
     environment:
       TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN}
       ALLOWED_CHAT_IDS: ${ALLOWED_CHAT_IDS:-}
       DEFAULT_LANGUAGE: ${DEFAULT_LANGUAGE:-en}
       TZ: ${TZ:-UTC}
-      ENABLE_BIST: ${ENABLE_BIST:-true}
+      ENABLE_BIST: ${ENABLE_BIST:-false}
       DB_PATH: /data/bot.db
       HEALTH_PORT: "8080"
       CRYPTO_SCAN_SECONDS: "60"
       TRADITIONAL_SCAN_SECONDS: "300"
       DEFAULT_COOLDOWN_MINUTES: "30"
     volumes:
-      - panda_price_bot_data:/data
+      - pulse_radar_data:/data
     deploy:
       resources:
         limits:
           memory: 256M
 
 volumes:
-  panda_price_bot_data:
-    name: panda_price_bot_data
+  pulse_radar_data:
+    name: pulse_radar_data
