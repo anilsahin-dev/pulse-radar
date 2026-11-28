@@ -64,8 +64,8 @@ Most price bots either spam you on stale 24h percentages or bury you under noisy
 
 1. **Clone the repository**
    ```bash
-   git clone https://github.com/<your-username>/panda-price-bot.git
-   cd panda-price-bot
+   git clone https://github.com/anilsahin-dev/panda-radar.git
+   cd panda-radar
    ```
 
 2. **Configure environment**
