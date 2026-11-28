@@ -1,0 +1,266 @@
+from __future__ import annotations
+
+import asyncio
+import logging
+from collections import defaultdict
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+from aiohttp import web
+from aiogram import Bot, Dispatcher
+from aiogram.client.default import DefaultBotProperties
+from aiogram.enums import ParseMode
+from aiogram.types import BotCommand
+
+from bot.config import Settings
+from bot.db import Database
+from bot.engine.alerts import AlertEngine, ScanResult, is_quiet_hours
+from bot.engine.briefing import build_briefing_text
+from bot.engine.radar import MarketRadar
+from bot.providers.price_service import PriceService
+from bot.telegram_ui.formatters import (
+    filter_radar_items,
+    format_anomaly_single,
+    format_anomaly_wave,
+    format_radar_report,
+    format_triggered_alert,
+    localize_display,
+)
+from bot.telegram_ui.handlers import build_router
+from bot.telegram_ui.keyboards import alert_triggered_keyboard, cockpit_keyboard, quote_keyboard, radar_keyboard
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+)
+logger = logging.getLogger("panda-radar")
+
+BOT_COMMANDS = [
+    BotCommand(command="radar", description="Autonomous Market Anomaly Radar / Anomali Radarı"),
+    BotCommand(command="pulse", description="Investor Cockpit & Macro Pulse / Piyasa Özeti"),
+    BotCommand(command="price", description="Single or Multi-Ticker Quote / Fiyat Sorgu"),
+    BotCommand(command="alerts", description="Manage Price Alerts / Alarmlarım"),
+    BotCommand(command="settings", description="Sensitivity, Quiet Hours & Language / Ayarlar"),
+    BotCommand(command="lang", description="Switch EN / TR Language"),
+]
+
+
+async def _start_health_server(port: int) -> web.AppRunner:
+    app = web.Application()
+
+    async def health(_request: web.Request) -> web.Response:
+        return web.json_response({"status": "ok", "service": "panda-radar"})
+
+    app.router.add_get("/health", health)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "0.0.0.0", port)
+    await site.start()
+    logger.info("Health server listening on :%d", port)
+    return runner
+
+
+async def _dispatch_scan_result(bot: Bot, db: Database, result: ScanResult) -> None:
+    for ev in result.triggered_alerts:
+        try:
+            s = await db.get_settings(ev.alert.chat_id)
+            await bot.send_message(
+                ev.alert.chat_id,
+                format_triggered_alert(ev, lang=s.language),
+                reply_markup=alert_triggered_keyboard(ev.alert.id, ev.quote.symbol, ev.is_one_shot, lang=s.language),
+            )
+        except Exception as exc:
+            logger.error("Failed sending alert #%d: %s", ev.alert.id, exc)
+
+    grouped: dict[tuple[int, str], list] = defaultdict(list)
+    for anom in result.anomalies:
+        grouped[(anom.item.chat_id, anom.direction)].append(anom)
+
+    for (chat_id, direction), events in grouped.items():
+        try:
+            s = await db.get_settings(chat_id)
+            if len(events) >= 3:
+                await bot.send_message(chat_id, format_anomaly_wave(events, direction, lang=s.language))
+            else:
+                for ev in events:
+                    await bot.send_message(
+                        chat_id,
+                        format_anomaly_single(ev, lang=s.language),
+                        reply_markup=quote_keyboard(ev.quote.symbol, True, lang=s.language),
+                    )
+        except Exception as exc:
+            logger.error("Failed sending anomaly to %d: %s", chat_id, exc)
+
+    for dead in result.dead_symbols:
+        try:
+            s = await db.get_settings(dead.chat_id)
+            msg = (
+                f"⚠️ <code>{dead.symbol}</code> için üst üste veri alınamadı; otomatik duraklatıldı."
+                if s.language == "tr"
+                else f"⚠️ Could not fetch data for <code>{dead.symbol}</code> repeatedly; auto-paused."
+            )
+            await bot.send_message(dead.chat_id, msg)
+        except Exception as exc:
+            logger.error("Failed sending dead-symbol notice: %s", exc)
+
+
+async def _scanner_loop(
+    bot: Bot,
+    db: Database,
+    engine: AlertEngine,
+    markets: set[str],
+    interval_seconds: int,
+    label: str,
+) -> None:
+    logger.info("Starting %s scanner (every %ds)", label, interval_seconds)
+    await asyncio.sleep(5)
+    while True:
+        try:
+            res = await engine.scan_markets(markets)
+            await _dispatch_scan_result(bot, db, res)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.exception("Error in %s scanner: %s", label, exc)
+        await asyncio.sleep(interval_seconds)
+
+
+async def _radar_loop(
+    bot: Bot,
+    db: Database,
+    radar: MarketRadar,
+    tz_name: str,
+    enable_bist: bool,
+    interval_seconds: int = 300,
+) -> None:
+    logger.info("Starting autonomous market radar (every %ds)", interval_seconds)
+    await asyncio.sleep(20)
+    while True:
+        try:
+            chat_ids = await db.list_all_chat_ids()
+            eligible = []
+            for cid in chat_ids:
+                s = await db.get_settings(cid)
+                if s.market_radar_enabled and not is_quiet_hours(s.quiet_hours):
+                    eligible.append(s)
+            if eligible:
+                report = await radar.scan(include_bist=enable_bist, for_alert=True)
+                has_shock = report.regime_shock_key is not None and not radar._is_cooled_down("REGIME_SHOCK")
+                if has_shock or report.items:
+                    if has_shock:
+                        radar.mark_sent("REGIME_SHOCK")
+                    for it in report.items:
+                        radar.mark_sent(it.quote.symbol)
+                    for s in eligible:
+                        inc_bist = enable_bist and (s.language == "tr")
+                        visible = filter_radar_items(report, "all", include_bist=inc_bist)
+                        if not visible and not has_shock:
+                            continue
+                        top_syms = [(it.quote.symbol, localize_display(it.quote, s.language)) for it in visible[:4]]
+                        msg = format_radar_report(report, "all", lang=s.language, tz_name=tz_name, include_bist=inc_bist)
+                        kb = radar_keyboard("all", top_syms, lang=s.language, include_bist=inc_bist)
+                        try:
+                            await bot.send_message(s.chat_id, msg, reply_markup=kb)
+                        except Exception as exc:
+                            logger.error("Failed sending radar report to %d: %s", s.chat_id, exc)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.exception("Error in market radar loop: %s", exc)
+        await asyncio.sleep(interval_seconds)
+
+
+async def _briefing_loop(
+    bot: Bot, db: Database, prices: PriceService, radar: MarketRadar, tz_name: str
+) -> None:
+    tz = ZoneInfo(tz_name)
+    logger.info("Starting briefing scheduler (tz=%s)", tz_name)
+    while True:
+        try:
+            now = datetime.now(tz)
+            hhmm = now.strftime("%H:%M")
+            date_str = now.strftime("%Y-%m-%d")
+            for chat_id in await db.list_all_chat_ids():
+                s = await db.get_settings(chat_id)
+                if not s.briefing_enabled:
+                    continue
+                hours = [h.strip() for h in s.briefing_hours.split(",") if h.strip()]
+                if hhmm in hours:
+                    slot_key = f"{date_str}_{hhmm}"
+                    if not await db.was_briefing_sent(chat_id, slot_key):
+                        text = await build_briefing_text(db, prices, chat_id, tz_name=tz_name, radar=radar)
+                        await bot.send_message(chat_id, text, reply_markup=cockpit_keyboard(s.language))
+                        await db.mark_briefing_sent(chat_id, slot_key)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.exception("Error in briefing loop: %s", exc)
+        await asyncio.sleep(30)
+
+
+async def run() -> None:
+    settings = Settings()
+    if not settings.telegram_bot_token:
+        raise RuntimeError("TELEGRAM_BOT_TOKEN is required")
+
+    db = Database(settings.db_path, default_language=settings.default_language)
+    await db.init()
+
+    for cid in settings.allowed_chat_id_set:
+        await db.get_settings(cid)
+
+    prices = PriceService(cache_ttl_seconds=settings.cache_ttl_seconds)
+    engine = AlertEngine(db=db, prices=prices, dead_threshold=settings.dead_symbol_threshold)
+    radar = MarketRadar(prices=prices, cooldown_seconds=7200)
+
+    bot = Bot(
+        token=settings.telegram_bot_token,
+        default=DefaultBotProperties(parse_mode=ParseMode.HTML),
+    )
+    await bot.set_my_commands(BOT_COMMANDS)
+
+    dp = Dispatcher()
+    dp.include_router(
+        build_router(
+            db,
+            prices,
+            radar,
+            settings.allowed_chat_id_set,
+            tz_name=settings.tz,
+            enable_bist=settings.enable_bist,
+        )
+    )
+
+    health_runner = await _start_health_server(settings.health_port)
+
+    tasks = [
+        asyncio.create_task(_scanner_loop(bot, db, engine, {"crypto"}, settings.crypto_scan_seconds, "crypto")),
+        asyncio.create_task(
+            _scanner_loop(
+                bot, db, engine, {"bist", "us", "fx_gold"}, settings.traditional_scan_seconds, "traditional"
+            )
+        ),
+        asyncio.create_task(_radar_loop(bot, db, radar, settings.tz, settings.enable_bist, 300)),
+        asyncio.create_task(_briefing_loop(bot, db, prices, radar, settings.tz)),
+    ]
+
+    try:
+        logger.info(
+            "Bot polling started (default_lang=%s, tz=%s, allowed=%s)",
+            settings.default_language,
+            settings.tz,
+            settings.allowed_chat_id_set or "ALL",
+        )
+        await dp.start_polling(bot)
+    finally:
+        for t_item in tasks:
+            t_item.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await health_runner.cleanup()
+        await prices.close()
+        await db.close()
+        await bot.session.close()
+
+
+if __name__ == "__main__":
+    asyncio.run(run())
