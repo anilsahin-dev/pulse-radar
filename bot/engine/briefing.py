@@ -22,7 +22,8 @@ async def build_briefing_text(
     chat_id: int,
     tz_name: str = "UTC",
     radar: MarketRadar | None = None,
-) -> str:
+    only_if_noteworthy: bool = False,
+) -> str | None:
     settings = await db.get_settings(chat_id)
     lang = settings.language
     now_local = datetime.now(ZoneInfo(tz_name))
@@ -44,6 +45,40 @@ async def build_briefing_text(
         asyncio.gather(*(prices.get_quote(s) for s in pulse_syms)),
         radar_coro,
     )
+
+    alerts = await db.list_alerts(chat_id, active_only=True)
+    near_alerts: list[tuple] = []
+    if alerts:
+        a_quotes = await asyncio.gather(*(prices.get_quote(a.symbol) for a in alerts))
+        for a, q in zip(alerts, a_quotes):
+            if not q or a.condition not in ("above", "below") or q.price <= 0:
+                continue
+            dist_pct = abs((a.target_value - q.price) / q.price) * 100.0
+            if dist_pct <= 3.0:
+                near_alerts.append((a, q, dist_pct))
+
+    if only_if_noteworthy:
+        noteworthy = False
+        if macro.vix and macro.vix.change_pct >= 10.0:
+            noteworthy = True
+        for q in pulse_quotes:
+            if not q:
+                continue
+            chg = abs(q.change_pct)
+            if q.symbol == "BTCUSDT" and chg >= 5.0:
+                noteworthy = True
+            elif q.symbol in ("GRAM", "XAUUSD", "BRENT") and chg >= 3.0:
+                noteworthy = True
+            elif q.symbol in ("^GSPC", "^IXIC", "XU100.IS") and chg >= 2.2:
+                noteworthy = True
+            elif q.symbol in ("USDTRY", "EURUSD") and chg >= 1.5:
+                noteworthy = True
+        if radar_report and any(it.intensity >= 75.0 for it in radar_report.items):
+            noteworthy = True
+        if any(dist <= 2.0 for _, _, dist in near_alerts):
+            noteworthy = True
+        if not noteworthy:
+            return None
 
     parts: list[str] = [header, "━━━━━━━━━━━━━━━━━━━━"]
 
@@ -103,21 +138,12 @@ async def build_briefing_text(
             parts.append("\n".join(wl_lines))
 
     # 5. Approaching Alerts
-    alerts = await db.list_alerts(chat_id, active_only=True)
-    if alerts:
-        a_quotes = await asyncio.gather(*(prices.get_quote(a.symbol) for a in alerts))
-        near_lines: list[str] = []
-        for a, q in zip(alerts, a_quotes):
-            if not q or a.condition not in ("above", "below") or q.price <= 0:
-                continue
-            dist_pct = abs((a.target_value - q.price) / q.price) * 100.0
-            if dist_pct <= 3.0:
-                arrow = "⬆️" if a.condition == "above" else "⬇️"
-                disp = localize_display(q, lang)
-                near_lines.append(
-                    f"• {arrow} <b>{disp}</b>: {fmt_price(q.price, q.currency)} → {fmt_price(a.target_value, q.currency)} ({dist_pct:.1f}%)"
-                )
-        if near_lines:
-            parts.append("\n" + t(lang, "cockpit_near") + "\n" + "\n".join(near_lines))
+    if near_alerts:
+        near_lines = [
+            f"• {'⬆️' if a.condition == 'above' else '⬇️'} <b>{localize_display(q, lang)}</b>: "
+            f"{fmt_price(q.price, q.currency)} → {fmt_price(a.target_value, q.currency)} ({dist:.1f}%)"
+            for a, q, dist in near_alerts
+        ]
+        parts.append("\n" + t(lang, "cockpit_near") + "\n" + "\n".join(near_lines))
 
     return "\n".join(parts)

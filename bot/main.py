@@ -212,8 +212,14 @@ async def _briefing_loop(
                 if hhmm in hours:
                     slot_key = f"{date_str}_{hhmm}"
                     if not await db.was_briefing_sent(chat_id, slot_key):
-                        text = await build_briefing_text(db, prices, chat_id, tz_name=tz_name, radar=radar)
-                        await bot.send_message(chat_id, text, reply_markup=cockpit_keyboard(s.language))
+                        text = await build_briefing_text(
+                            db, prices, chat_id, tz_name=tz_name, radar=radar, only_if_noteworthy=True
+                        )
+                        if text:
+                            await bot.send_message(chat_id, text, reply_markup=cockpit_keyboard(s.language))
+                            logger.info("Scheduled cockpit sent to %d (%s)", chat_id, slot_key)
+                        else:
+                            logger.info("Scheduled cockpit skipped for %d (%s: markets calm)", chat_id, slot_key)
                         await db.mark_briefing_sent(chat_id, slot_key)
         except asyncio.CancelledError:
             raise
