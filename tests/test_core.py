@@ -8,7 +8,7 @@ from zoneinfo import ZoneInfo
 from bot.db import AlertRecord, Database, UserSettings, WatchlistItem
 from bot.engine.alerts import evaluate_alert, evaluate_anomaly, is_quiet_hours
 from bot.engine.nlp import AlertIntent, GreetingIntent, QuoteIntent, parse_user_text
-from bot.engine.radar import compute_intensity_score
+from bot.engine.radar import compute_intensity_score, crypto_bar_thresholds, is_range_breakout
 from bot.i18n import t
 from bot.providers.indicators import build_technical_snapshot, compute_atr_pct, compute_return_zscore, compute_rsi
 from bot.providers.models import AssetQuote, Candle
@@ -139,6 +139,19 @@ class TestIndicatorsAndAlerts(unittest.TestCase):
 
         self.assertIn("Anomaly Radar", t("en", "btn_radar"))
         self.assertIn("Anomali Radarı", t("tr", "btn_radar"))
+
+    def test_asset_nature_floors_and_range_breakout(self) -> None:
+        btc_1h, _, _ = crypto_bar_thresholds("BTCUSDT")
+        zec_1h, _, _ = crypto_bar_thresholds("ZECUSDT")
+        pepe_1h, _, _ = crypto_bar_thresholds("PEPEUSDT")
+        # BTC < altcoin < meme coin thresholds
+        self.assertLess(btc_1h, zec_1h)
+        self.assertLess(zec_1h, pepe_1h)
+        self.assertGreaterEqual(pepe_1h, 8.0)
+        # Middle of range -> NOT a breakout; near high/low -> breakout
+        self.assertFalse(is_range_breakout(714.89, 690.11, 734.78))
+        self.assertTrue(is_range_breakout(733.0, 690.11, 734.78))
+        self.assertTrue(is_range_breakout(692.0, 690.11, 734.78))
 
 
 class TestRadarDedup(unittest.IsolatedAsyncioTestCase):

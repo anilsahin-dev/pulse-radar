@@ -19,6 +19,37 @@ BIST_LEADERS = (
 
 COMMODITY_FX_LEADERS = ("GRAM", "ONS", "GUMUS", "BRENT", "WTI", "DOGALGAZ", "BAKIR", "USDTRY")
 
+# Asset-nature tiers for crypto (meme/high-beta coins need much larger moves than BTC/ETH!)
+CRYPTO_MAJORS = {"BTCUSDT", "ETHUSDT", "BNBUSDT", "SOLUSDT", "XRPUSDT"}
+CRYPTO_MEME_HIGH_BETA = {
+    "PEPEUSDT", "DOGEUSDT", "SHIBUSDT", "WIFUSDT", "BONKUSDT", "FLOKIUSDT",
+    "TRUMPUSDT", "PUMPUSDT", "WLFIUSDT", "FARTCOINUSDT", "PENGUUSDT", "MEMEUSDT",
+    "BOMEUSDT", "NEIROUSDT", "TURBOUSDT", "1000PEPEUSDT", "1000SHIBUSDT",
+}
+
+SENSITIVITY_PUSH_FLOOR = {
+    "scalper": 55.0,
+    "trader": 68.0,
+    "investor": 80.0,
+}
+
+
+def crypto_bar_thresholds(symbol: str) -> tuple[float, float, float]:
+    """Return (min_1h_pct, min_vol_ratio, min_24h_or_breakout_pct) tailored to asset nature."""
+    if symbol in CRYPTO_MAJORS:
+        return 3.5, 2.5, 3.5
+    if symbol in CRYPTO_MEME_HIGH_BETA:
+        return 8.0, 3.0, 8.0
+    return 5.5, 3.0, 5.0
+
+
+def is_range_breakout(price: float, support: float | None, resistance: float | None) -> bool:
+    """Return True if price is testing/breaking its 20-bar high or low (not bouncing in dead middle)."""
+    if not support or not resistance or resistance <= support:
+        return True
+    rng = resistance - support
+    return price >= (resistance - rng * 0.12) or price <= (support + rng * 0.12)
+
 # English search queries for commodities so Yahoo News returns relevant headlines
 NEWS_QUERY_MAP = {
     "GRAM": "gold price",
@@ -152,7 +183,7 @@ class MarketRadar:
                 shock_key = "radar_shock_up"
                 shock_params = {"btc": btc_s, "total": total, "count": breadth_up}
 
-        # 1. Crypto anomalies
+        # 1. Crypto anomalies (asset-nature aware!)
         btc_calm = btc_1h is not None and abs(btc_1h) < 1.0
         for q, snap in crypto_results:
             if not snap or snap.last_bar_change_pct is None:
@@ -161,32 +192,44 @@ class MarketRadar:
                 continue
             bar_chg = snap.last_bar_change_pct
             abs_bar = abs(bar_chg)
+            abs_24h = abs(q.change_pct)
             atr = snap.atr_14_pct or 1.5
             vol = snap.volume_ratio or 1.0
             rsi = snap.rsi_14
             z = snap.return_zscore
 
-            is_stat_shock = (abs_bar >= max(2.8, atr * 2.0) and vol >= 2.2) or (
-                z is not None and abs(z) >= 3.0 and vol >= 2.0 and abs_bar >= 2.0
+            min_1h, min_vol, min_24h = crypto_bar_thresholds(q.symbol)
+            breakout = is_range_breakout(q.price, snap.support, snap.resistance)
+
+            # For autonomous push alerts, ignore tiny bounces inside a flat 20-bar range!
+            if for_alert and abs_24h < min_24h and not breakout:
+                continue
+
+            # Effective thresholds: stricter for push alerts, slightly looser for manual radar view
+            eff_1h = min_1h if for_alert else (min_1h * 0.7)
+            eff_vol = min_vol if for_alert else max(2.0, min_vol * 0.75)
+
+            is_stat_shock = (abs_bar >= max(eff_1h, atr * 2.3) and vol >= eff_vol) or (
+                z is not None and abs(z) >= 3.5 and abs_bar >= eff_1h and vol >= eff_vol
             )
             if is_stat_shock:
                 key = "radar_lbl_shock_up" if bar_chg > 0 else "radar_lbl_shock_down"
                 intensity = compute_intensity_score(abs_bar, atr, vol, z, rsi)
                 items.append(MarketAnomalyItem(q, snap, "shock", key, {"vol": f"{vol:.1f}", "chg": f"{bar_chg:+.1f}%"}, intensity))
-            elif btc_calm and q.symbol != "BTCUSDT" and abs_bar >= 3.2 and vol >= 1.8:
+            elif btc_calm and q.symbol != "BTCUSDT" and abs_bar >= max(eff_1h, 4.5) and vol >= eff_vol:
                 key = "radar_lbl_decouple_up" if bar_chg > 0 else "radar_lbl_decouple_down"
                 intensity = compute_intensity_score(abs_bar, atr, vol, z, rsi, decoupled=True)
                 items.append(MarketAnomalyItem(q, snap, "decouple", key, {"chg": f"{bar_chg:+.1f}%"}, intensity))
-            elif vol >= 3.5 and abs_bar >= 1.5:
+            elif vol >= max(4.0, eff_vol + 1.0) and abs_bar >= (eff_1h * 0.75):
                 intensity = compute_intensity_score(abs_bar, atr, vol, z, rsi)
                 items.append(MarketAnomalyItem(q, snap, "volume", "radar_lbl_volume", {"vol": f"{vol:.1f}", "chg": f"{bar_chg:+.1f}%"}, intensity))
-            elif rsi is not None and ((rsi <= 22 or rsi >= 80) and abs_bar >= 2.5):
-                key = "radar_lbl_rsi_low_shock" if rsi <= 22 else "radar_lbl_rsi_high_shock"
-                intensity = compute_intensity_score(max(abs_bar, abs(q.change_pct) * 0.4), atr, vol, z, rsi)
+            elif rsi is not None and ((rsi <= 20 or rsi >= 82) and abs_bar >= (eff_1h * 0.8) and abs_24h >= min_24h):
+                key = "radar_lbl_rsi_low_shock" if rsi <= 20 else "radar_lbl_rsi_high_shock"
+                intensity = compute_intensity_score(max(abs_bar, abs_24h * 0.4), atr, vol, z, rsi)
                 items.append(MarketAnomalyItem(q, snap, "rsi_extreme", key, {"chg": f"{bar_chg:+.1f}%"}, intensity))
             elif not for_alert and rsi is not None and (rsi <= 26 or rsi >= 76):
                 key = "radar_lbl_rsi_low" if rsi <= 26 else "radar_lbl_rsi_high"
-                intensity = compute_intensity_score(max(abs_bar, abs(q.change_pct) * 0.35), atr, vol, z, rsi)
+                intensity = compute_intensity_score(max(abs_bar, abs_24h * 0.35), atr, vol, z, rsi)
                 items.append(MarketAnomalyItem(q, snap, "rsi_extreme", key, {"chg": f"{bar_chg:+.1f}%"}, intensity))
 
         # 2. BIST leaders (optional/regional)

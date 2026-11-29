@@ -16,7 +16,7 @@ from bot.config import Settings
 from bot.db import Database
 from bot.engine.alerts import AlertEngine, ScanResult, is_quiet_hours
 from bot.engine.briefing import build_briefing_text
-from bot.engine.radar import MarketRadar
+from bot.engine.radar import MarketRadar, SENSITIVITY_PUSH_FLOOR
 from bot.providers.price_service import PriceService
 from bot.telegram_ui.formatters import (
     filter_radar_items,
@@ -156,22 +156,37 @@ async def _radar_loop(
                 if has_shock or report.items:
                     if has_shock:
                         await radar.mark_sent("REGIME_SHOCK", "regime_shock", 0.0, 0)
-                    for it in report.items:
-                        await radar.mark_sent(it.quote.symbol, it.kind, it.quote.price, it.tech.last_candle_ts)
-                    pushed_syms = [it.quote.symbol for it in report.items]
-                    logger.info("Radar push sent (shock=%s, items=%s)", has_shock, pushed_syms)
+                    sent_any_symbols: set[str] = set()
                     for s in eligible:
+                        min_intensity = SENSITIVITY_PUSH_FLOOR.get(s.sensitivity, 68.0)
                         inc_bist = enable_bist and (s.language == "tr")
-                        visible = filter_radar_items(report, "all", include_bist=inc_bist)
+                        strong_items = [it for it in report.items if it.intensity >= min_intensity]
+                        if not strong_items and not has_shock:
+                            continue
+                        filtered_report = type(report)(
+                            btc_1h_pct=report.btc_1h_pct,
+                            breadth_up=report.breadth_up,
+                            breadth_down=report.breadth_down,
+                            total_scanned=report.total_scanned,
+                            regime_shock_key=report.regime_shock_key if has_shock else None,
+                            regime_shock_params=report.regime_shock_params if has_shock else {},
+                            items=strong_items,
+                        )
+                        visible = filter_radar_items(filtered_report, "all", include_bist=inc_bist)
                         if not visible and not has_shock:
                             continue
+                        for it in visible:
+                            sent_any_symbols.add(it.quote.symbol)
+                            await radar.mark_sent(it.quote.symbol, it.kind, it.quote.price, it.tech.last_candle_ts)
                         top_syms = [(it.quote.symbol, localize_display(it.quote, s.language)) for it in visible[:4]]
-                        msg = format_radar_report(report, "all", lang=s.language, tz_name=tz_name, include_bist=inc_bist)
+                        msg = format_radar_report(filtered_report, "all", lang=s.language, tz_name=tz_name, include_bist=inc_bist)
                         kb = radar_keyboard("all", top_syms, lang=s.language, include_bist=inc_bist)
                         try:
                             await bot.send_message(s.chat_id, msg, reply_markup=kb)
                         except Exception as exc:
                             logger.error("Failed sending radar report to %d: %s", s.chat_id, exc)
+                    if sent_any_symbols or has_shock:
+                        logger.info("Radar push sent (shock=%s, items=%s)", has_shock, sorted(sent_any_symbols))
         except asyncio.CancelledError:
             raise
         except Exception as exc:
