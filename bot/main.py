@@ -33,6 +33,10 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
 )
+# Silence noisy per-request HTTP & healthcheck logs so real events stand out
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
+logging.getLogger("aiohttp.access").setLevel(logging.WARNING)
 logger = logging.getLogger("pulse-radar")
 
 BOT_COMMANDS = [
@@ -145,12 +149,17 @@ async def _radar_loop(
                     eligible.append(s)
             if eligible:
                 report = await radar.scan(include_bist=enable_bist, for_alert=True)
-                has_shock = report.regime_shock_key is not None and not radar._is_cooled_down("REGIME_SHOCK")
+                has_shock = (
+                    report.regime_shock_key is not None
+                    and await radar.should_alert_item("REGIME_SHOCK", 0.0, 0, cooldown_override=14400)
+                )
                 if has_shock or report.items:
                     if has_shock:
-                        radar.mark_sent("REGIME_SHOCK")
+                        await radar.mark_sent("REGIME_SHOCK", "regime_shock", 0.0, 0)
                     for it in report.items:
-                        radar.mark_sent(it.quote.symbol)
+                        await radar.mark_sent(it.quote.symbol, it.kind, it.quote.price, it.tech.last_candle_ts)
+                    pushed_syms = [it.quote.symbol for it in report.items]
+                    logger.info("Radar push sent (shock=%s, items=%s)", has_shock, pushed_syms)
                     for s in eligible:
                         inc_bist = enable_bist and (s.language == "tr")
                         visible = filter_radar_items(report, "all", include_bist=inc_bist)
@@ -211,7 +220,7 @@ async def run() -> None:
 
     prices = PriceService(cache_ttl_seconds=settings.cache_ttl_seconds)
     engine = AlertEngine(db=db, prices=prices, dead_threshold=settings.dead_symbol_threshold)
-    radar = MarketRadar(prices=prices, cooldown_seconds=7200)
+    radar = MarketRadar(prices=prices, db=db, cooldown_seconds=21600)
 
     bot = Bot(
         token=settings.telegram_bot_token,

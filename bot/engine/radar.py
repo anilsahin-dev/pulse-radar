@@ -5,6 +5,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any
 
+from bot.db import Database
 from bot.market_hours import is_market_open
 from bot.providers.indicators import build_technical_snapshot
 from bot.providers.models import AssetQuote, TechnicalSnapshot
@@ -88,8 +89,9 @@ class MarketRadarReport:
 class MarketRadar:
     """Autonomous multi-asset statistical anomaly radar (Crypto + US Most Actives + Commodities + BIST + VIX)."""
 
-    def __init__(self, prices: PriceService, cooldown_seconds: int = 7200) -> None:
+    def __init__(self, prices: PriceService, db: Database | None = None, cooldown_seconds: int = 21600) -> None:
         self.prices = prices
+        self.db = db
         self._cooldown = cooldown_seconds
         self._last_sent: dict[str, float] = {}
         self._last_report: tuple[float, MarketRadarReport] | None = None
@@ -99,12 +101,17 @@ class MarketRadar:
             return self._last_report[1]
         return None
 
-    def _is_cooled_down(self, key: str) -> bool:
-        last = self._last_sent.get(key)
-        return last is not None and (time.monotonic() - last) < self._cooldown
+    async def should_alert_item(self, symbol: str, price: float, candle_ts: int, cooldown_override: int | None = None) -> bool:
+        cd = cooldown_override or self._cooldown
+        if self.db is not None:
+            return await self.db.should_send_radar(symbol, price, candle_ts, cooldown_seconds=cd)
+        last = self._last_sent.get(symbol)
+        return last is None or (time.monotonic() - last) >= cd
 
-    def mark_sent(self, key: str) -> None:
-        self._last_sent[key] = time.monotonic()
+    async def mark_sent(self, symbol: str, kind: str = "anomaly", price: float = 0.0, candle_ts: int = 0) -> None:
+        self._last_sent[symbol] = time.monotonic()
+        if self.db is not None:
+            await self.db.record_radar_sent(symbol, kind, price, candle_ts)
 
     async def scan(self, include_bist: bool = True, for_alert: bool = False) -> MarketRadarReport:
         top_crypto = await self.prices.binance.get_top_usdt_tickers(min_quote_volume_usd=10_000_000.0, limit=40)
@@ -150,7 +157,7 @@ class MarketRadar:
         for q, snap in crypto_results:
             if not snap or snap.last_bar_change_pct is None:
                 continue
-            if for_alert and self._is_cooled_down(q.symbol):
+            if for_alert and not await self.should_alert_item(q.symbol, q.price, snap.last_candle_ts):
                 continue
             bar_chg = snap.last_bar_change_pct
             abs_bar = abs(bar_chg)
@@ -199,7 +206,7 @@ class MarketRadar:
             for q, snap in bist_results:
                 if not q or not snap or snap.last_bar_change_pct is None:
                     continue
-                if for_alert and self._is_cooled_down(q.symbol):
+                if for_alert and not await self.should_alert_item(q.symbol, q.price, snap.last_candle_ts):
                     continue
                 bar_chg = snap.last_bar_change_pct
                 abs_bar = abs(bar_chg)
@@ -226,7 +233,8 @@ class MarketRadar:
 
             us_results = await asyncio.gather(*(_analyze_us(q) for q in us_actives))
             for q, snap in us_results:
-                if for_alert and self._is_cooled_down(q.symbol):
+                ts = snap.last_candle_ts if snap else 0
+                if for_alert and not await self.should_alert_item(q.symbol, q.price, ts):
                     continue
                 abs_daily = abs(q.change_pct)
                 bar_chg = snap.last_bar_change_pct if snap and snap.last_bar_change_pct is not None else q.change_pct
@@ -254,7 +262,8 @@ class MarketRadar:
             for q, snap in fx_results:
                 if not q:
                     continue
-                if for_alert and self._is_cooled_down(q.symbol):
+                ts = snap.last_candle_ts if snap else 0
+                if for_alert and not await self.should_alert_item(q.symbol, q.price, ts):
                     continue
                 bar_chg = snap.last_bar_change_pct if snap and snap.last_bar_change_pct is not None else 0.0
                 atr = snap.atr_14_pct if snap and snap.atr_14_pct else 0.7
@@ -269,15 +278,16 @@ class MarketRadar:
                     intensity = compute_intensity_score(max(abs_bar * 1.5, abs_daily * 1.2), atr, None, z, rsi)
                     items.append(MarketAnomalyItem(q, snap or build_technical_snapshot([], "1h"), "shock", key, {"detail": detail}, intensity))
 
-        # 5. VIX panic spike
-        vix_q = await self.prices.get_quote("VIX")
-        if vix_q and vix_q.change_pct >= 10.0 and (not for_alert or not self._is_cooled_down("^VIX")):
-            items.append(
-                MarketAnomalyItem(
-                    vix_q, build_technical_snapshot([], "1h"), "macro",
-                    "radar_lbl_vix", {"chg": f"+{vix_q.change_pct:.1f}%"}, min(100.0, 60.0 + vix_q.change_pct * 2.0),
+        # 5. VIX panic spike (only when US market is open during autonomous alerts!)
+        if not for_alert or is_market_open("us"):
+            vix_q = await self.prices.get_quote("VIX")
+            if vix_q and vix_q.change_pct >= 10.0 and (not for_alert or await self.should_alert_item("^VIX", vix_q.price, 0)):
+                items.append(
+                    MarketAnomalyItem(
+                        vix_q, build_technical_snapshot([], "1h"), "macro",
+                        "radar_lbl_vix", {"chg": f"+{vix_q.change_pct:.1f}%"}, min(100.0, 60.0 + vix_q.change_pct * 2.0),
+                    )
                 )
-            )
 
         items.sort(key=lambda x: x.intensity, reverse=True)
         top_items = items[:20]

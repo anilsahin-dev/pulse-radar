@@ -40,3 +40,4 @@ class TechnicalSnapshot:
     resistance: float | None
     trend_code: str             # "strong_up", "up", "flat", "down", "strong_down"
     interval: str               # "1h", "4h", "1d"
+    last_candle_ts: int = 0

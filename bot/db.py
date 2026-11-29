@@ -105,6 +105,14 @@ CREATE TABLE IF NOT EXISTS briefing_log (
     PRIMARY KEY (chat_id, slot_key)
 );
 
+CREATE TABLE IF NOT EXISTS radar_history (
+    symbol TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    last_price REAL NOT NULL,
+    last_candle_ts INTEGER NOT NULL DEFAULT 0,
+    sent_at TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_alerts_active ON alerts(active, market);
 CREATE INDEX IF NOT EXISTS idx_watchlist_chat ON watchlist(chat_id);
 """
@@ -399,6 +407,65 @@ class Database:
         await self.conn.execute(
             "INSERT OR IGNORE INTO briefing_log (chat_id, slot_key, sent_at) VALUES (?, ?, ?)",
             (chat_id, slot_key, _utcnow()),
+        )
+        await self.conn.commit()
+
+    # --- Persistent Radar Deduplication ---
+    async def should_send_radar(
+        self,
+        symbol: str,
+        price: float,
+        candle_ts: int,
+        cooldown_seconds: int = 21600,  # 6 hours default
+        min_price_delta_pct: float = 4.0,
+    ) -> bool:
+        """Prevent duplicate radar spam across cycles and container restarts."""
+        cur = await self.conn.execute(
+            "SELECT last_price, last_candle_ts, sent_at FROM radar_history WHERE symbol = ?",
+            (symbol,),
+        )
+        row = await cur.fetchone()
+        if row is None:
+            return True
+
+        last_price = float(row["last_price"])
+        last_ts = int(row["last_candle_ts"])
+        try:
+            sent_dt = datetime.fromisoformat(row["sent_at"])
+            if sent_dt.tzinfo is None:
+                sent_dt = sent_dt.replace(tzinfo=timezone.utc)
+        except ValueError:
+            return True
+
+        elapsed = (datetime.now(timezone.utc) - sent_dt).total_seconds()
+        # Same candle already alerted -> never re-alert
+        if candle_ts > 0 and candle_ts == last_ts:
+            return False
+
+        # Compute price delta since last alert
+        delta_pct = abs((price - last_price) / last_price) * 100.0 if (last_price > 0 and price > 0) else 100.0
+
+        # Inside cooldown window: only allow if there is a major NEW price move (>= 4%)
+        if elapsed < cooldown_seconds:
+            return delta_pct >= min_price_delta_pct
+
+        # Even after cooldown expires, don't spam if price is still sitting at the exact same level (< 2%)
+        if last_price > 0 and price > 0 and delta_pct < 2.0:
+            return False
+        return True
+
+    async def record_radar_sent(self, symbol: str, kind: str, price: float, candle_ts: int) -> None:
+        await self.conn.execute(
+            """
+            INSERT INTO radar_history (symbol, kind, last_price, last_candle_ts, sent_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(symbol) DO UPDATE SET
+                kind = excluded.kind,
+                last_price = excluded.last_price,
+                last_candle_ts = excluded.last_candle_ts,
+                sent_at = excluded.sent_at
+            """,
+            (symbol, kind, price, candle_ts, _utcnow()),
         )
         await self.conn.commit()
 

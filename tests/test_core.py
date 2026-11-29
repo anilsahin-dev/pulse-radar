@@ -1,10 +1,11 @@
 from __future__ import annotations
 
+import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
-from bot.db import AlertRecord, UserSettings, WatchlistItem
+from bot.db import AlertRecord, Database, UserSettings, WatchlistItem
 from bot.engine.alerts import evaluate_alert, evaluate_anomaly, is_quiet_hours
 from bot.engine.nlp import AlertIntent, GreetingIntent, QuoteIntent, parse_user_text
 from bot.engine.radar import compute_intensity_score
@@ -138,6 +139,26 @@ class TestIndicatorsAndAlerts(unittest.TestCase):
 
         self.assertIn("Anomaly Radar", t("en", "btn_radar"))
         self.assertIn("Anomali Radarı", t("tr", "btn_radar"))
+
+
+class TestRadarDedup(unittest.IsolatedAsyncioTestCase):
+    async def test_persistent_radar_dedup_prevents_spam(self) -> None:
+        with tempfile.NamedTemporaryFile(suffix=".db") as tmp:
+            db = Database(tmp.name)
+            await db.init()
+            # 1. First time -> allowed
+            self.assertTrue(await db.should_send_radar("WLFIUSDT", 0.0170, 1000))
+            await db.record_radar_sent("WLFIUSDT", "rsi_extreme", 0.0170, 1000)
+
+            # 2. Same candle -> blocked even if price moves
+            self.assertFalse(await db.should_send_radar("WLFIUSDT", 0.0150, 1000))
+
+            # 3. New candle, but price barely changed (< 4%) inside 6h cooldown -> blocked!
+            self.assertFalse(await db.should_send_radar("WLFIUSDT", 0.0168, 2000))
+
+            # 4. New candle AND major new move (>= 4% from last alerted price) -> allowed!
+            self.assertTrue(await db.should_send_radar("WLFIUSDT", 0.0159, 2000))
+            await db.close()
 
 
 if __name__ == "__main__":

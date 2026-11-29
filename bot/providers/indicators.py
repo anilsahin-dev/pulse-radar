@@ -121,6 +121,7 @@ def build_technical_snapshot(candles: list[Candle], interval: str) -> TechnicalS
         )
         last_bar_change_pct = round(cur_chg if abs(cur_chg) >= abs(prev_chg) else prev_chg, 2)
 
+    last_candle_ts = candles[-1].timestamp if candles else 0
     return TechnicalSnapshot(
         rsi_14=rsi,
         atr_14_pct=atr_pct,
@@ -131,4 +132,5 @@ def build_technical_snapshot(candles: list[Candle], interval: str) -> TechnicalS
         resistance=resistance,
         trend_code=trend_code,
         interval=interval,
+        last_candle_ts=last_candle_ts,
     )
