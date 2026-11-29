@@ -41,3 +41,9 @@ class TechnicalSnapshot:
     trend_code: str             # "strong_up", "up", "flat", "down", "strong_down"
     interval: str               # "1h", "4h", "1d"
     last_candle_ts: int = 0
+    # Self-calibrating 7-day impact metrics
+    p98_return_pct: float | None = None
+    move_4h_pct: float | None = None
+    body_ratio: float | None = None
+    vol_percentile: float | None = None
+    range_pos_7d: float | None = None

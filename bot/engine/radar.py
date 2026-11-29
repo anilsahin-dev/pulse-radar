@@ -19,38 +19,12 @@ BIST_LEADERS = (
 
 COMMODITY_FX_LEADERS = ("GRAM", "ONS", "GUMUS", "BRENT", "WTI", "DOGALGAZ", "BAKIR", "USDTRY")
 
-# Asset-nature tiers for crypto (meme/high-beta coins need much larger moves than BTC/ETH!)
-CRYPTO_MAJORS = {"BTCUSDT", "ETHUSDT", "BNBUSDT", "SOLUSDT", "XRPUSDT"}
-CRYPTO_MEME_HIGH_BETA = {
-    "PEPEUSDT", "DOGEUSDT", "SHIBUSDT", "WIFUSDT", "BONKUSDT", "FLOKIUSDT",
-    "TRUMPUSDT", "PUMPUSDT", "WLFIUSDT", "FARTCOINUSDT", "PENGUUSDT", "MEMEUSDT",
-    "BOMEUSDT", "NEIROUSDT", "TURBOUSDT", "1000PEPEUSDT", "1000SHIBUSDT",
-}
-
 SENSITIVITY_PUSH_FLOOR = {
-    "scalper": 55.0,
-    "trader": 68.0,
-    "investor": 80.0,
+    "scalper": 58.0,
+    "trader": 70.0,
+    "investor": 82.0,
 }
 
-
-def crypto_bar_thresholds(symbol: str) -> tuple[float, float, float]:
-    """Return (min_1h_pct, min_vol_ratio, min_24h_or_breakout_pct) tailored to asset nature."""
-    if symbol in CRYPTO_MAJORS:
-        return 3.5, 2.5, 3.5
-    if symbol in CRYPTO_MEME_HIGH_BETA:
-        return 8.0, 3.0, 8.0
-    return 5.5, 3.0, 5.0
-
-
-def is_range_breakout(price: float, support: float | None, resistance: float | None) -> bool:
-    """Return True if price is testing/breaking its 20-bar high or low (not bouncing in dead middle)."""
-    if not support or not resistance or resistance <= support:
-        return True
-    rng = resistance - support
-    return price >= (resistance - rng * 0.12) or price <= (support + rng * 0.12)
-
-# English search queries for commodities so Yahoo News returns relevant headlines
 NEWS_QUERY_MAP = {
     "GRAM": "gold price",
     "XAUUSD": "gold price",
@@ -66,43 +40,110 @@ NEWS_QUERY_MAP = {
 
 def compute_intensity_score(
     abs_move_pct: float,
-    atr_pct: float | None,
-    vol_ratio: float | None,
-    zscore: float | None,
-    rsi: float | None,
+    p98_pct: float | None,
+    vol_percentile: float | None,
+    body_ratio: float | None,
+    structural_break: bool = False,
+    move_4h_pct: float | None = None,
     decoupled: bool = False,
 ) -> float:
-    """Compute a normalized 0-100 statistical anomaly intensity score across all asset classes."""
+    """Compute a normalized 0-100 self-calibrating impact score from the asset's own 7-day distribution."""
+    base_p98 = p98_pct if (p98_pct and p98_pct >= 0.4) else 1.5
     score = 0.0
-    # 1. Statistical rarity (Z-Score of latest bar return, up to 35 pts)
-    if zscore is not None:
-        score += min(35.0, max(0.0, (abs(zscore) - 1.5) * 14.0))
-    # 2. Volatility-adjusted move (ATR multiple, up to 30 pts)
-    atr = atr_pct if (atr_pct and atr_pct > 0.1) else 1.5
-    atr_mult = abs_move_pct / atr
-    score += min(30.0, max(0.0, (atr_mult - 1.0) * 12.0))
-    # 3. Volume confirmation (up to 25 pts)
-    if vol_ratio is not None and vol_ratio > 1.2:
-        score += min(25.0, (vol_ratio - 1.2) * 10.0)
-    # 4. RSI extremity (up to 15 pts)
-    if rsi is not None and (rsi <= 26 or rsi >= 76):
-        score += min(15.0, (abs(rsi - 50.0) - 24.0) * 0.75)
-    # 5. Decoupling bonus (moving independently of market leader)
-    if decoupled:
+
+    # 1. Own 7-day P98 multiple (up to 40 pts)
+    p98_mult = abs_move_pct / base_p98
+    score += min(40.0, max(0.0, (p98_mult - 0.7) * 28.0))
+
+    # 2. 4h cumulative shock multiple (up to 25 pts)
+    if move_4h_pct is not None:
+        m4_mult = abs(move_4h_pct) / base_p98
+        score += min(25.0, max(0.0, (m4_mult - 1.4) * 18.0))
+
+    # 3. 7-day volume percentile (up to 20 pts)
+    if vol_percentile is not None and vol_percentile >= 80.0:
+        score += min(20.0, (vol_percentile - 80.0) * 1.0)
+
+    # 4. Candle body conviction (up to 10 pts)
+    if body_ratio is not None and body_ratio >= 0.50:
+        score += min(10.0, (body_ratio - 0.40) * 16.0)
+
+    # 5. Structural breakout & decoupling bonuses
+    if structural_break:
         score += 12.0
-    # 6. Large absolute move floor (e.g. >10% daily move on active US stock)
-    score = max(score, min(85.0, abs_move_pct * 4.2))
+    if decoupled:
+        score += 10.0
+
     return round(min(100.0, score), 1)
+
+
+def evaluate_self_calibrating_impact(
+    snap: TechnicalSnapshot,
+    for_alert: bool = True,
+    btc_calm: bool = False,
+    is_btc: bool = False,
+) -> tuple[str, str, dict[str, Any], float] | None:
+    """
+    Pure data-driven anomaly evaluation using ONLY the asset's own 7-day (168-bar) distribution.
+    Zero hardcoded coin/stock lists! Rejects fakeout wicks, mid-range noise, and low-volume bounces.
+    Returns (kind, label_key, label_params, intensity) or None.
+    """
+    bar_chg = snap.last_bar_change_pct
+    p98 = snap.p98_return_pct
+    if bar_chg is None or p98 is None or p98 <= 0:
+        return None
+
+    abs_bar = abs(bar_chg)
+    body = snap.body_ratio if snap.body_ratio is not None else 0.0
+    vol_p = snap.vol_percentile  # None for synthetic/FX without volume
+    m4h = snap.move_4h_pct
+    pos_7d = snap.range_pos_7d if snap.range_pos_7d is not None else 50.0
+
+    structural_break = pos_7d >= 88.0 or pos_7d <= 12.0
+    same_dir_4h = m4h is not None and (bar_chg * m4h) > 0 and abs(m4h) >= abs_bar * 0.7
+
+    # 1. Genuine 1h Self-Calibrated Breakout Shock (exceeds own 7d P98, solid body, real volume, structural impact)
+    min_1h_mult = 1.15 if for_alert else 0.90
+    min_body = 0.50 if for_alert else 0.42
+    min_vol_p = 93.0 if for_alert else 85.0
+
+    vol_ok = (vol_p is None) or (vol_p >= min_vol_p)
+    impact_ok = structural_break or (same_dir_4h and abs_bar >= p98 * 1.45)
+
+    if abs_bar >= max(p98 * min_1h_mult, 1.0) and body >= min_body and vol_ok and impact_ok:
+        decoupled = btc_calm and not is_btc
+        intensity = compute_intensity_score(abs_bar, p98, vol_p, body, structural_break, m4h, decoupled)
+        if decoupled:
+            key = "radar_lbl_decouple_up" if bar_chg > 0 else "radar_lbl_decouple_down"
+            return "decouple", key, {"chg": f"{bar_chg:+.1f}%"}, intensity
+        key = "radar_lbl_shock_up" if bar_chg > 0 else "radar_lbl_shock_down"
+        return "shock", key, {"chg": f"{bar_chg:+.1f}%"}, intensity
+
+    # 2. Sustained 4h Cumulative Shock (catches steady 4h rallies/dumps like SNDK +16.5%!)
+    cum_mult = 2.25 if for_alert else 1.80
+    if m4h is not None and abs(m4h) >= max(p98 * cum_mult, 2.8) and body >= 0.45:
+        if not for_alert or structural_break or abs(m4h) >= p98 * 2.6:
+            intensity = compute_intensity_score(abs_bar, p98, vol_p, body, structural_break, m4h, False)
+            key = "radar_lbl_cum4h_up" if m4h > 0 else "radar_lbl_cum4h_down"
+            return "shock", key, {"chg": f"{m4h:+.1f}%"}, intensity
+
+    # 3. Manual radar discovery only: extreme RSI at structural extreme (never wakes up phone!)
+    if not for_alert and snap.rsi_14 is not None and (snap.rsi_14 <= 24 or snap.rsi_14 >= 78) and structural_break:
+        key = "radar_lbl_rsi_low" if snap.rsi_14 <= 24 else "radar_lbl_rsi_high"
+        intensity = compute_intensity_score(abs_bar, p98, vol_p, body, structural_break, m4h, False)
+        return "rsi_extreme", key, {"chg": f"{bar_chg:+.1f}%"}, max(intensity, 48.0)
+
+    return None
 
 
 @dataclass
 class MarketAnomalyItem:
     quote: AssetQuote
     tech: TechnicalSnapshot
-    kind: str            # "shock", "decouple", "volume", "rsi_extreme", "macro"
-    label_key: str       # i18n key
+    kind: str
+    label_key: str
     label_params: dict[str, Any] = field(default_factory=dict)
-    intensity: float = 50.0  # 0-100 normalized severity score
+    intensity: float = 50.0
     headline: str | None = None
 
 
@@ -118,7 +159,7 @@ class MarketRadarReport:
 
 
 class MarketRadar:
-    """Autonomous multi-asset statistical anomaly radar (Crypto + US Most Actives + Commodities + BIST + VIX)."""
+    """Autonomous multi-asset self-calibrating statistical anomaly radar."""
 
     def __init__(self, prices: PriceService, db: Database | None = None, cooldown_seconds: int = 21600) -> None:
         self.prices = prices
@@ -132,7 +173,9 @@ class MarketRadar:
             return self._last_report[1]
         return None
 
-    async def should_alert_item(self, symbol: str, price: float, candle_ts: int, cooldown_override: int | None = None) -> bool:
+    async def should_alert_item(
+        self, symbol: str, price: float, candle_ts: int, cooldown_override: int | None = None
+    ) -> bool:
         cd = cooldown_override or self._cooldown
         if self.db is not None:
             return await self.db.should_send_radar(symbol, price, candle_ts, cooldown_seconds=cd)
@@ -145,12 +188,13 @@ class MarketRadar:
             await self.db.record_radar_sent(symbol, kind, price, candle_ts)
 
     async def scan(self, include_bist: bool = True, for_alert: bool = False) -> MarketRadarReport:
-        top_crypto = await self.prices.binance.get_top_usdt_tickers(min_quote_volume_usd=10_000_000.0, limit=40)
+        top_crypto = await self.prices.binance.get_top_usdt_tickers(min_quote_volume_usd=10_000_000.0, limit=35)
 
         async def _analyze_crypto(q: AssetQuote) -> tuple[AssetQuote, TechnicalSnapshot | None]:
             res = ResolvedSymbol(q.symbol, q.display, "crypto", q.symbol, "USD")
-            candles = await self.prices.binance.get_candles(res, interval="1h", limit=35)
-            snap = build_technical_snapshot(candles, "1h") if len(candles) >= 16 else None
+            # Fetch 168 hourly bars (7 full days) so every coin self-calibrates its own P98 & volume!
+            candles = await self.prices.binance.get_candles(res, interval="1h", limit=168)
+            snap = build_technical_snapshot(candles, "1h") if len(candles) >= 30 else None
             return q, snap
 
         crypto_results = await asyncio.gather(*(_analyze_crypto(q) for q in top_crypto))
@@ -166,9 +210,9 @@ class MarketRadar:
             bar_chg = snap.last_bar_change_pct
             if q.symbol == "BTCUSDT":
                 btc_1h = bar_chg
-            if bar_chg >= 1.5:
+            if bar_chg >= 1.8:
                 breadth_up += 1
-            elif bar_chg <= -1.5:
+            elif bar_chg <= -1.8:
                 breadth_down += 1
 
         total = len(crypto_results)
@@ -176,63 +220,28 @@ class MarketRadar:
         shock_params: dict[str, Any] = {}
         if total >= 10:
             btc_s = f"{btc_1h:+.1f}%" if btc_1h is not None else "-"
-            if (btc_1h is not None and btc_1h <= -2.5) or breadth_down >= int(total * 0.55):
+            if (btc_1h is not None and btc_1h <= -2.8) or breadth_down >= int(total * 0.55):
                 shock_key = "radar_shock_down"
                 shock_params = {"btc": btc_s, "total": total, "count": breadth_down}
-            elif (btc_1h is not None and btc_1h >= 2.5) or breadth_up >= int(total * 0.55):
+            elif (btc_1h is not None and btc_1h >= 2.8) or breadth_up >= int(total * 0.55):
                 shock_key = "radar_shock_up"
                 shock_params = {"btc": btc_s, "total": total, "count": breadth_up}
 
-        # 1. Crypto anomalies (asset-nature aware!)
+        # 1. Crypto (self-calibrating 7-day impact model)
         btc_calm = btc_1h is not None and abs(btc_1h) < 1.0
         for q, snap in crypto_results:
-            if not snap or snap.last_bar_change_pct is None:
+            if not snap:
                 continue
             if for_alert and not await self.should_alert_item(q.symbol, q.price, snap.last_candle_ts):
                 continue
-            bar_chg = snap.last_bar_change_pct
-            abs_bar = abs(bar_chg)
-            abs_24h = abs(q.change_pct)
-            atr = snap.atr_14_pct or 1.5
-            vol = snap.volume_ratio or 1.0
-            rsi = snap.rsi_14
-            z = snap.return_zscore
-
-            min_1h, min_vol, min_24h = crypto_bar_thresholds(q.symbol)
-            breakout = is_range_breakout(q.price, snap.support, snap.resistance)
-
-            # For autonomous push alerts, ignore tiny bounces inside a flat 20-bar range!
-            if for_alert and abs_24h < min_24h and not breakout:
-                continue
-
-            # Effective thresholds: stricter for push alerts, slightly looser for manual radar view
-            eff_1h = min_1h if for_alert else (min_1h * 0.7)
-            eff_vol = min_vol if for_alert else max(2.0, min_vol * 0.75)
-
-            is_stat_shock = (abs_bar >= max(eff_1h, atr * 2.3) and vol >= eff_vol) or (
-                z is not None and abs(z) >= 3.5 and abs_bar >= eff_1h and vol >= eff_vol
+            verdict = evaluate_self_calibrating_impact(
+                snap, for_alert=for_alert, btc_calm=btc_calm, is_btc=(q.symbol == "BTCUSDT")
             )
-            if is_stat_shock:
-                key = "radar_lbl_shock_up" if bar_chg > 0 else "radar_lbl_shock_down"
-                intensity = compute_intensity_score(abs_bar, atr, vol, z, rsi)
-                items.append(MarketAnomalyItem(q, snap, "shock", key, {"vol": f"{vol:.1f}", "chg": f"{bar_chg:+.1f}%"}, intensity))
-            elif btc_calm and q.symbol != "BTCUSDT" and abs_bar >= max(eff_1h, 4.5) and vol >= eff_vol:
-                key = "radar_lbl_decouple_up" if bar_chg > 0 else "radar_lbl_decouple_down"
-                intensity = compute_intensity_score(abs_bar, atr, vol, z, rsi, decoupled=True)
-                items.append(MarketAnomalyItem(q, snap, "decouple", key, {"chg": f"{bar_chg:+.1f}%"}, intensity))
-            elif vol >= max(4.0, eff_vol + 1.0) and abs_bar >= (eff_1h * 0.75):
-                intensity = compute_intensity_score(abs_bar, atr, vol, z, rsi)
-                items.append(MarketAnomalyItem(q, snap, "volume", "radar_lbl_volume", {"vol": f"{vol:.1f}", "chg": f"{bar_chg:+.1f}%"}, intensity))
-            elif rsi is not None and ((rsi <= 20 or rsi >= 82) and abs_bar >= (eff_1h * 0.8) and abs_24h >= min_24h):
-                key = "radar_lbl_rsi_low_shock" if rsi <= 20 else "radar_lbl_rsi_high_shock"
-                intensity = compute_intensity_score(max(abs_bar, abs_24h * 0.4), atr, vol, z, rsi)
-                items.append(MarketAnomalyItem(q, snap, "rsi_extreme", key, {"chg": f"{bar_chg:+.1f}%"}, intensity))
-            elif not for_alert and rsi is not None and (rsi <= 26 or rsi >= 76):
-                key = "radar_lbl_rsi_low" if rsi <= 26 else "radar_lbl_rsi_high"
-                intensity = compute_intensity_score(max(abs_bar, abs_24h * 0.35), atr, vol, z, rsi)
-                items.append(MarketAnomalyItem(q, snap, "rsi_extreme", key, {"chg": f"{bar_chg:+.1f}%"}, intensity))
+            if verdict:
+                kind, key, params, intensity = verdict
+                items.append(MarketAnomalyItem(q, snap, kind, key, params, intensity))
 
-        # 2. BIST leaders (optional/regional)
+        # 2. BIST leaders (self-calibrating 1mo hourly history)
         if include_bist and (not for_alert or is_market_open("bist")):
             async def _analyze_bist(ticker: str) -> tuple[AssetQuote | None, TechnicalSnapshot | None]:
                 q = await self.prices.get_quote(ticker)
@@ -242,36 +251,28 @@ class MarketRadar:
                 if not res:
                     return q, None
                 candles = await self.prices.yahoo.get_candles(res, interval="1h", range_="1mo")
-                snap = build_technical_snapshot(candles, "1h") if len(candles) >= 16 else None
+                snap = build_technical_snapshot(candles[-168:], "1h") if len(candles) >= 30 else None
                 return q, snap
 
             bist_results = await asyncio.gather(*(_analyze_bist(t) for t in BIST_LEADERS))
             for q, snap in bist_results:
-                if not q or not snap or snap.last_bar_change_pct is None:
+                if not q or not snap:
                     continue
                 if for_alert and not await self.should_alert_item(q.symbol, q.price, snap.last_candle_ts):
                     continue
-                bar_chg = snap.last_bar_change_pct
-                abs_bar = abs(bar_chg)
-                atr = snap.atr_14_pct or 1.2
-                vol = snap.volume_ratio or 1.0
-                rsi = snap.rsi_14
-                z = snap.return_zscore
-                if abs_bar >= max(2.2, atr * 2.0) and vol >= 2.0:
-                    key = "radar_lbl_bist_up" if bar_chg > 0 else "radar_lbl_bist_down"
-                    intensity = compute_intensity_score(abs_bar, atr, vol, z, rsi)
-                    items.append(MarketAnomalyItem(q, snap, "shock", key, {"chg": f"{bar_chg:+.1f}%"}, intensity))
-                elif not for_alert and rsi is not None and (rsi <= 26 or rsi >= 76):
-                    key = "radar_lbl_bist_low" if rsi <= 26 else "radar_lbl_bist_high"
-                    intensity = compute_intensity_score(abs(q.change_pct), atr, vol, z, rsi)
-                    items.append(MarketAnomalyItem(q, snap, "rsi_extreme", key, {"chg": f"{q.change_pct:+.1f}%"}, intensity))
+                verdict = evaluate_self_calibrating_impact(snap, for_alert=for_alert)
+                if verdict:
+                    kind, key, params, intensity = verdict
+                    items.append(MarketAnomalyItem(q, snap, kind, key, params, intensity))
 
-        # 3. Dynamic US Most Actives (volume-driven — catches hot IPOs & earnings breakouts)
+        # 3. Dynamic US Most Actives (volume-driven + self-calibrating 1mo hourly history)
         if not for_alert or is_market_open("us"):
             us_actives = await self.prices.yahoo.get_us_most_actives(count=20, min_volume=5_000_000, min_price=2.0)
 
             async def _analyze_us(q: AssetQuote) -> tuple[AssetQuote, TechnicalSnapshot | None]:
-                snap = await self.prices.get_technicals(q.symbol, "scalper")
+                res = ResolvedSymbol(q.symbol, q.display, "us", q.symbol, q.currency)
+                candles = await self.prices.yahoo.get_candles(res, interval="1h", range_="1mo")
+                snap = build_technical_snapshot(candles[-168:], "1h") if len(candles) >= 30 else None
                 return q, snap
 
             us_results = await asyncio.gather(*(_analyze_us(q) for q in us_actives))
@@ -279,26 +280,30 @@ class MarketRadar:
                 ts = snap.last_candle_ts if snap else 0
                 if for_alert and not await self.should_alert_item(q.symbol, q.price, ts):
                     continue
-                abs_daily = abs(q.change_pct)
-                bar_chg = snap.last_bar_change_pct if snap and snap.last_bar_change_pct is not None else q.change_pct
-                abs_bar = abs(bar_chg)
-                atr = snap.atr_14_pct if snap and snap.atr_14_pct else 1.5
-                vol = snap.volume_ratio if snap and snap.volume_ratio else 1.5
-                z = snap.return_zscore if snap else None
-                rsi = snap.rsi_14 if snap else None
-                if abs_bar >= max(2.5, atr * 2.0) or (not for_alert and abs_daily >= 6.0):
+                verdict = evaluate_self_calibrating_impact(snap, for_alert=for_alert) if snap else None
+                if verdict:
+                    kind, key, params, intensity = verdict
+                    items.append(MarketAnomalyItem(q, snap, kind, key, params, intensity))
+                elif not for_alert and abs(q.change_pct) >= 8.0:
                     key = "radar_lbl_us_up" if q.change_pct >= 0 else "radar_lbl_us_down"
-                    detail = f"{q.change_pct:+.1f}%"
-                    intensity = compute_intensity_score(max(abs_bar, abs_daily * 0.75), atr, vol, z, rsi)
-                    items.append(MarketAnomalyItem(q, snap or build_technical_snapshot([], "1h"), "shock", key, {"detail": detail}, intensity))
+                    items.append(
+                        MarketAnomalyItem(
+                            q, snap or build_technical_snapshot([], "1h"), "shock", key,
+                            {"detail": f"{q.change_pct:+.1f}%"}, min(85.0, abs(q.change_pct) * 4.5),
+                        )
+                    )
 
-        # 4. Commodities (Gold, Silver, Brent, WTI, NatGas, Copper) & FX
+        # 4. Commodities & FX (self-calibrating 1mo hourly history)
         if not for_alert or is_market_open("fx_gold"):
             async def _analyze_fx(ticker: str) -> tuple[AssetQuote | None, TechnicalSnapshot | None]:
                 q = await self.prices.get_quote(ticker)
                 if not q:
                     return None, None
-                snap = await self.prices.get_technicals(q.symbol, "scalper")
+                res = resolve_symbol("ONS" if ticker == "GRAM" else ticker)
+                if not res:
+                    return q, None
+                candles = await self.prices.yahoo.get_candles(res, interval="1h", range_="1mo")
+                snap = build_technical_snapshot(candles[-168:], "1h") if len(candles) >= 30 else None
                 return q, snap
 
             fx_results = await asyncio.gather(*(_analyze_fx(t) for t in COMMODITY_FX_LEADERS))
@@ -308,34 +313,33 @@ class MarketRadar:
                 ts = snap.last_candle_ts if snap else 0
                 if for_alert and not await self.should_alert_item(q.symbol, q.price, ts):
                     continue
-                bar_chg = snap.last_bar_change_pct if snap and snap.last_bar_change_pct is not None else 0.0
-                atr = snap.atr_14_pct if snap and snap.atr_14_pct else 0.7
-                z = snap.return_zscore if snap else None
-                rsi = snap.rsi_14 if snap else None
-                abs_bar = abs(bar_chg)
-                abs_daily = abs(q.change_pct)
-                if abs_bar >= max(1.2, atr * 2.0) or (not for_alert and abs_daily >= 2.5):
-                    move = bar_chg if abs_bar >= 1.2 else q.change_pct
-                    key = "radar_lbl_comm_up" if move >= 0 else "radar_lbl_comm_down"
-                    detail = f"1h {bar_chg:+.1f}%" if abs_bar >= 1.2 else f"{q.change_pct:+.1f}%"
-                    intensity = compute_intensity_score(max(abs_bar * 1.5, abs_daily * 1.2), atr, None, z, rsi)
-                    items.append(MarketAnomalyItem(q, snap or build_technical_snapshot([], "1h"), "shock", key, {"detail": detail}, intensity))
+                verdict = evaluate_self_calibrating_impact(snap, for_alert=for_alert) if snap else None
+                if verdict:
+                    kind, key, params, intensity = verdict
+                    items.append(MarketAnomalyItem(q, snap, kind, key, params, intensity))
+                elif not for_alert and abs(q.change_pct) >= 3.0:
+                    key = "radar_lbl_comm_up" if q.change_pct >= 0 else "radar_lbl_comm_down"
+                    items.append(
+                        MarketAnomalyItem(
+                            q, snap or build_technical_snapshot([], "1h"), "shock", key,
+                            {"detail": f"{q.change_pct:+.1f}%"}, min(80.0, abs(q.change_pct) * 8.0),
+                        )
+                    )
 
-        # 5. VIX panic spike (only when US market is open during autonomous alerts!)
+        # 5. VIX panic spike (only when US market is open during autonomous alerts)
         if not for_alert or is_market_open("us"):
             vix_q = await self.prices.get_quote("VIX")
             if vix_q and vix_q.change_pct >= 10.0 and (not for_alert or await self.should_alert_item("^VIX", vix_q.price, 0)):
                 items.append(
                     MarketAnomalyItem(
                         vix_q, build_technical_snapshot([], "1h"), "macro",
-                        "radar_lbl_vix", {"chg": f"+{vix_q.change_pct:.1f}%"}, min(100.0, 60.0 + vix_q.change_pct * 2.0),
+                        "radar_lbl_vix", {"chg": f"+{vix_q.change_pct:.1f}%"}, min(100.0, 65.0 + vix_q.change_pct * 2.0),
                     )
                 )
 
         items.sort(key=lambda x: x.intensity, reverse=True)
         top_items = items[:20]
 
-        # Attach filtered news headlines for top 6 anomalies
         async def _attach_news(item: MarketAnomalyItem) -> None:
             sym = item.quote.symbol
             if sym in NEWS_QUERY_MAP:

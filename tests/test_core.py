@@ -8,7 +8,7 @@ from zoneinfo import ZoneInfo
 from bot.db import AlertRecord, Database, UserSettings, WatchlistItem
 from bot.engine.alerts import evaluate_alert, evaluate_anomaly, is_quiet_hours
 from bot.engine.nlp import AlertIntent, GreetingIntent, QuoteIntent, parse_user_text
-from bot.engine.radar import compute_intensity_score, crypto_bar_thresholds, is_range_breakout
+from bot.engine.radar import compute_intensity_score, evaluate_self_calibrating_impact
 from bot.i18n import t
 from bot.providers.indicators import build_technical_snapshot, compute_atr_pct, compute_return_zscore, compute_rsi
 from bot.providers.models import AssetQuote, Candle
@@ -132,26 +132,37 @@ class TestIndicatorsAndAlerts(unittest.TestCase):
         self.assertIsNotNone(z)
         self.assertGreater(z, 3.0)
 
-        extreme_score = compute_intensity_score(6.0, 1.5, 3.5, z, 82.0, decoupled=True)
-        mild_score = compute_intensity_score(1.5, 1.5, 1.0, 1.0, 50.0, decoupled=False)
+        extreme_score = compute_intensity_score(6.0, 2.0, 98.0, 0.85, structural_break=True, move_4h_pct=8.0, decoupled=True)
+        mild_score = compute_intensity_score(1.5, 2.0, 60.0, 0.30, structural_break=False, move_4h_pct=0.5, decoupled=False)
         self.assertGreater(extreme_score, 75.0)
         self.assertLess(mild_score, 30.0)
 
         self.assertIn("Anomaly Radar", t("en", "btn_radar"))
         self.assertIn("Anomali Radarı", t("tr", "btn_radar"))
 
-    def test_asset_nature_floors_and_range_breakout(self) -> None:
-        btc_1h, _, _ = crypto_bar_thresholds("BTCUSDT")
-        zec_1h, _, _ = crypto_bar_thresholds("ZECUSDT")
-        pepe_1h, _, _ = crypto_bar_thresholds("PEPEUSDT")
-        # BTC < altcoin < meme coin thresholds
-        self.assertLess(btc_1h, zec_1h)
-        self.assertLess(zec_1h, pepe_1h)
-        self.assertGreaterEqual(pepe_1h, 8.0)
-        # Middle of range -> NOT a breakout; near high/low -> breakout
-        self.assertFalse(is_range_breakout(714.89, 690.11, 734.78))
-        self.assertTrue(is_range_breakout(733.0, 690.11, 734.78))
-        self.assertTrue(is_range_breakout(692.0, 690.11, 734.78))
+    def test_self_calibrating_7d_impact_model(self) -> None:
+        # 1. Volatile asset (7d P98 ~ 4%) making a 2.5% mid-range bounce -> MUST BE REJECTED!
+        noisy_candles = [
+            Candle(i * 3600, 100, 104 if i % 4 == 0 else 101, 96 if i % 4 == 2 else 99, 103.5 if i % 4 == 0 else 96.5 if i % 4 == 2 else 100, 1000.0 + (i % 10) * 100)
+            for i in range(60)
+        ]
+        noisy_candles.append(Candle(60 * 3600, 98.0, 100.6, 97.9, 100.4, 1500.0))
+        snap_noise = build_technical_snapshot(noisy_candles, "1h")
+        self.assertIsNone(evaluate_self_calibrating_impact(snap_noise, for_alert=True))
+
+        # 2. Same asset breaking 7d high with >1.15x P98, strong body, and P98+ volume -> MUST PASS!
+        breakout_candles = list(noisy_candles[:-1])
+        breakout_candles.append(Candle(60 * 3600, 102.0, 111.5, 101.8, 111.0, 5000.0))
+        snap_break = build_technical_snapshot(breakout_candles, "1h")
+        res = evaluate_self_calibrating_impact(snap_break, for_alert=True)
+        self.assertIsNotNone(res)
+        self.assertGreaterEqual(res[3], 70.0)
+
+        # 3. Fakeout wick (huge spike up, closes back near open -> low body_ratio) -> MUST BE REJECTED!
+        wick_candles = list(noisy_candles[:-1])
+        wick_candles.append(Candle(60 * 3600, 102.0, 112.0, 101.8, 103.0, 5000.0))
+        snap_wick = build_technical_snapshot(wick_candles, "1h")
+        self.assertIsNone(evaluate_self_calibrating_impact(snap_wick, for_alert=True))
 
 
 class TestRadarDedup(unittest.IsolatedAsyncioTestCase):
