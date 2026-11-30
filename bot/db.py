@@ -168,18 +168,24 @@ class Database:
         row = await cur.fetchone()
         if row is None:
             now = _utcnow()
+            is_group = chat_id < 0
+            # Groups stay quiet by default (no unsolicited radar/briefing spam unless enabled via /settings)
+            default_push = 0 if is_group else 1
             await self.conn.execute(
-                "INSERT INTO user_settings (chat_id, language, updated_at) VALUES (?, ?, ?)",
-                (chat_id, self.default_language, now),
+                """
+                INSERT INTO user_settings (chat_id, briefing_enabled, anomaly_alerts_enabled, market_radar_enabled, language, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (chat_id, default_push, default_push, default_push, self.default_language, now),
             )
             await self.conn.commit()
             return UserSettings(
                 chat_id=chat_id,
                 sensitivity="trader",
-                briefing_enabled=True,
+                briefing_enabled=bool(default_push),
                 briefing_hours="09:30,18:15",
-                anomaly_alerts_enabled=True,
-                market_radar_enabled=True,
+                anomaly_alerts_enabled=bool(default_push),
+                market_radar_enabled=bool(default_push),
                 quiet_hours="00:00-08:00",
                 cooldown_minutes=30,
                 language=self.default_language,

@@ -54,11 +54,14 @@ class OwnerOnlyMiddleware(BaseMiddleware):
         if not self.allowed_chat_ids:
             return await handler(event, data)
         chat_id: int | None = None
-        if isinstance(event, Message) and event.chat:
-            chat_id = event.chat.id
-        elif isinstance(event, CallbackQuery) and event.message and event.message.chat:
-            chat_id = event.message.chat.id
-        if chat_id is not None and chat_id not in self.allowed_chat_ids:
+        user_id: int | None = None
+        if isinstance(event, Message):
+            chat_id = event.chat.id if event.chat else None
+            user_id = event.from_user.id if event.from_user else None
+        elif isinstance(event, CallbackQuery):
+            chat_id = event.message.chat.id if (event.message and event.message.chat) else None
+            user_id = event.from_user.id if event.from_user else None
+        if (chat_id not in self.allowed_chat_ids) and (user_id not in self.allowed_chat_ids):
             return None
         return await handler(event, data)
 
@@ -160,7 +163,8 @@ def build_router(
     @router.message(Command("start", "help"))
     async def cmd_start(message: Message) -> None:
         s = await db.get_settings(message.chat.id)
-        await message.answer(t(s.language, "help_text"), reply_markup=main_reply_keyboard(s.language))
+        kb = main_reply_keyboard(s.language) if message.chat.type == "private" else None
+        await message.answer(t(s.language, "help_text"), reply_markup=kb)
 
     @router.message(Command("lang", "dil"))
     async def cmd_lang(message: Message) -> None:
@@ -478,7 +482,8 @@ def build_router(
         intent = parse_user_text(message.text or "")
         if isinstance(intent, GreetingIntent):
             s = await db.get_settings(message.chat.id)
-            await message.answer(t(s.language, "help_text"), reply_markup=main_reply_keyboard(s.language))
+            kb = main_reply_keyboard(s.language) if message.chat.type == "private" else None
+            await message.answer(t(s.language, "help_text"), reply_markup=kb)
         elif isinstance(intent, QuoteIntent):
             if len(intent.raw_symbols) == 1:
                 await _send_single_quote(message, intent.raw_symbols[0], with_tech=False)
