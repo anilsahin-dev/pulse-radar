@@ -93,11 +93,7 @@ def build_router(
             await message.answer(t(lang, "not_found_single", sym=html.escape(raw_symbol)))
             return
         tech = await prices.get_technicals(quote.symbol, s.sensitivity) if with_tech else None
-        in_wl = await db.is_in_watchlist(message.chat.id, quote.symbol)
-        await message.answer(
-            format_quote(quote, tech, lang=lang),
-            reply_markup=quote_keyboard(quote.symbol, in_wl, lang=lang),
-        )
+        await message.answer(format_quote(quote, tech, lang=lang))
 
     async def _send_multi_quotes(message: Message, raw_symbols: list[str]) -> None:
         s = await db.get_settings(message.chat.id)
