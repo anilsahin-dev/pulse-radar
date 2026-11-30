@@ -112,7 +112,7 @@ async def build_briefing_text(
     for q in pulse_quotes:
         if q:
             disp = localize_display(q, lang)
-            pulse_lines.append(f"• <b>{disp}:</b> <code>{fmt_price(q.price, q.currency)}</code> ({fmt_pct(q.change_pct)})")
+            pulse_lines.append(f"• <b>{disp}:</b> {fmt_price(q.price, q.currency)} ({fmt_pct(q.change_pct)})")
     parts.append("\n".join(pulse_lines))
 
     # 3. Top 3 Market Anomalies
@@ -120,9 +120,9 @@ async def build_briefing_text(
         anom_lines = ["\n" + t(lang, "cockpit_anomalies")]
         for it in radar_report.items[:3]:
             q = it.quote
-            disp = localize_display(q, lang).replace("/USDT", "")
+            disp = localize_display(q, lang)
             lbl = t(lang, it.label_key, **it.label_params)
-            anom_lines.append(f"• <b>{disp}:</b> <code>{fmt_price(q.price, q.currency)}</code> ({fmt_pct(q.change_pct)}) — {lbl}")
+            anom_lines.append(f"• <b>{disp}:</b> {fmt_price(q.price, q.currency)} ({fmt_pct(q.change_pct)}) — {lbl}")
         parts.append("\n".join(anom_lines))
 
     # 4. Personal Watchlist
@@ -134,7 +134,7 @@ async def build_briefing_text(
             wl_lines = ["\n" + t(lang, "cockpit_watchlist", count=len(wl_quotes))]
             for q in sorted(wl_quotes, key=lambda x: x.change_pct, reverse=True)[:6]:
                 disp = localize_display(q, lang)
-                wl_lines.append(f"• <b>{disp}:</b> <code>{fmt_price(q.price, q.currency)}</code> ({fmt_pct(q.change_pct)})")
+                wl_lines.append(f"• <b>{disp}:</b> {fmt_price(q.price, q.currency)} ({fmt_pct(q.change_pct)})")
             parts.append("\n".join(wl_lines))
 
     # 5. Approaching Alerts

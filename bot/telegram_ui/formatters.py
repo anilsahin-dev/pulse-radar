@@ -28,7 +28,7 @@ DISPLAY_EN_MAP = {
 def localize_display(quote: AssetQuote, lang: str = "en") -> str:
     if lang == "en" and quote.symbol in DISPLAY_EN_MAP:
         return DISPLAY_EN_MAP[quote.symbol]
-    return quote.display
+    return quote.display.replace("/USDT", "")
 
 
 def fmt_price(price: float, currency: str = "USD") -> str:
@@ -85,7 +85,7 @@ def format_quote(quote: AssetQuote, tech: TechnicalSnapshot | None = None, lang:
     if quote.low_24h and quote.high_24h and quote.high_24h > quote.low_24h:
         bar = _range_bar(quote.low_24h, quote.high_24h, quote.price)
         lines.append(
-            f"{t(lang, 'range_label')}: <code>{fmt_price(quote.low_24h, quote.currency)}</code> {bar} <code>{fmt_price(quote.high_24h, quote.currency)}</code>"
+            f"{t(lang, 'range_label')}: {fmt_price(quote.low_24h, quote.currency)} {bar} {fmt_price(quote.high_24h, quote.currency)}"
         )
     if quote.volume_24h:
         lines.append(f"{t(lang, 'volume_label')}: {fmt_volume(quote.volume_24h, quote.currency)}")
@@ -114,7 +114,9 @@ def format_multi_quotes(quotes: list[AssetQuote], missing: list[str], lang: str 
     lines = [t(lang, "multi_title", count=len(quotes)), ""]
     for q in quotes:
         disp = localize_display(q, lang)
-        lines.append(f"• <b>{disp}:</b> <code>{fmt_price(q.price, q.currency)}</code>  ({fmt_pct(q.change_pct)})")
+        dot = "🟢" if q.change_pct > 0 else ("🔴" if q.change_pct < 0 else "⚪")
+        sign = "+" if q.change_pct > 0 else ""
+        lines.append(f"{dot} <b>{disp}</b>  <b>{fmt_price(q.price, q.currency)}</b>  ({sign}{q.change_pct:.2f}%)")
     if missing:
         lines.append("\n" + t(lang, "not_found_list", items=", ".join(missing)))
     return "\n".join(lines)
@@ -179,7 +181,7 @@ def format_anomaly_wave(events: list[AnomalyEvent], direction: str, lang: str = 
     for ev in sorted(events, key=lambda e: abs(e.bar_move_pct), reverse=True):
         q = ev.quote
         lines.append(
-            f"• <b>{localize_display(q, lang)}:</b> <code>{fmt_price(q.price, q.currency)}</code> ({ev.bar_move_pct:+.1f}%)"
+            f"• <b>{localize_display(q, lang)}:</b> {fmt_price(q.price, q.currency)} ({ev.bar_move_pct:+.1f}%)"
         )
     return "\n".join(lines)
 
@@ -252,7 +254,7 @@ def format_radar_report(
             sev = _severity_badge(it.intensity, lang)
             lbl = t(lang, it.label_key, **it.label_params)
             lines.append(
-                f"{dot} <b>{short_name}</b>  <code>{fmt_price(q.price, q.currency)}</code>  <b>{sign}{q.change_pct:.1f}%</b>  <i>[{sev}]</i>\n"
+                f"{dot} <b>{short_name}</b>  {fmt_price(q.price, q.currency)}  <b>{sign}{q.change_pct:.1f}%</b>  <i>[{sev}]</i>\n"
                 f"   ↳ {lbl}"
             )
             if it.headline:

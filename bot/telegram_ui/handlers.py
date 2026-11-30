@@ -155,8 +155,9 @@ def build_router(
         lines = [t(lang, "alerts_title", count=len(alerts)), ""]
         for a in alerts:
             curr = "TRY" if a.market == "bist" or a.symbol in ("GRAM", "CEYREK", "USDTRY", "EURTRY", "GBPTRY") else "USD"
+            clean_sym = a.symbol.replace("USDT", "").replace(".IS", "")
             note = f" — <i>{html.escape(a.note)}</i>" if a.note else ""
-            lines.append(f"• <b>#{a.id}</b> <code>{a.symbol}</code> {format_alert_condition(a, curr)}{note}")
+            lines.append(f"• <b>#{a.id} {clean_sym}</b> {format_alert_condition(a, curr)}{note}")
         lines.append("\n" + t(lang, "alerts_del_hint"))
         return "\n".join(lines), alerts_list_keyboard(alerts)
 
@@ -267,7 +268,7 @@ def build_router(
         lines = [t(s.language, "cockpit_watchlist", count=len(items)), ""]
         for w, q in zip(items, quotes):
             if q:
-                lines.append(f"• <b>{localize_display(q, s.language)}:</b> <code>{fmt_price(q.price, q.currency)}</code> ({fmt_pct(q.change_pct)})")
+                lines.append(f"• <b>{localize_display(q, s.language)}:</b> {fmt_price(q.price, q.currency)} ({fmt_pct(q.change_pct)})")
         await message.answer("\n".join(lines))
 
     @router.message(Command("ozet", "brief", "pulse"))
