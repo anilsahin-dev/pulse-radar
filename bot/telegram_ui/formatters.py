@@ -11,17 +11,17 @@ from bot.i18n import t
 from bot.providers.models import AssetQuote, TechnicalSnapshot
 
 DISPLAY_EN_MAP = {
-    "GRAM": "Gram Gold (TRY)",
-    "CEYREK": "Quarter Gold (TRY)",
-    "XAUUSD": "Gold (oz)",
-    "XAGUSD": "Silver (oz)",
+    "GRAM": "Gram Gold",
+    "CEYREK": "Quarter Gold",
+    "XAUUSD": "Gold",
+    "XAGUSD": "Silver",
     "BRENT": "Brent Oil",
-    "WTI": "Crude Oil (WTI)",
+    "WTI": "Crude Oil",
     "NATGAS": "Natural Gas",
     "COPPER": "Copper",
-    "^VIX": "Fear Index (VIX)",
-    "DX-Y.NYB": "US Dollar Index (DXY)",
-    "^TNX": "US 10Y Yield",
+    "^VIX": "VIX",
+    "DX-Y.NYB": "DXY",
+    "^TNX": "US 10Y",
 }
 
 
@@ -49,9 +49,15 @@ def fmt_price(price: float, currency: str = "USD") -> str:
 
 
 def fmt_pct(pct: float) -> str:
-    emoji = "🟢" if pct > 0 else ("🔴" if pct < 0 else "⚪")
+    arrow = "▲" if pct > 0 else ("▼" if pct < 0 else "·")
     sign = "+" if pct > 0 else ""
-    return f"{emoji} {sign}{pct:.2f}%"
+    return f"{arrow} {sign}{pct:.2f}%"
+
+
+def fmt_pct_short(pct: float) -> str:
+    arrow = "▲" if pct > 0 else ("▼" if pct < 0 else "·")
+    sign = "+" if pct > 0 else ""
+    return f"{arrow} {sign}{pct:.1f}%"
 
 
 def fmt_volume(vol: float | None, currency: str) -> str:
@@ -67,71 +73,57 @@ def fmt_volume(vol: float | None, currency: str) -> str:
     return f"{prefix}{vol:.0f}"
 
 
-def _range_bar(low: float, high: float, price: float, width: int = 8) -> str:
-    if high <= low:
-        return "━" * width
-    ratio = max(0.0, min(1.0, (price - low) / (high - low)))
-    pos = int(round(ratio * (width - 1)))
-    return "━" * pos + "●" + "━" * (width - 1 - pos)
-
-
 def format_quote(quote: AssetQuote, tech: TechnicalSnapshot | None = None, lang: str = "en") -> str:
-    badge = t(lang, f"sec_{quote.market}")
     disp = localize_display(quote, lang)
     lines = [
-        f"<b>{disp}</b>  <i>({badge})</i>",
-        f"{t(lang, 'price_label')}: <b>{fmt_price(quote.price, quote.currency)}</b>  {fmt_pct(quote.change_pct)}",
+        f"<b>{disp}</b>  {fmt_price(quote.price, quote.currency)}  {fmt_pct(quote.change_pct)}",
     ]
+    meta: list[str] = []
     if quote.low_24h and quote.high_24h and quote.high_24h > quote.low_24h:
-        bar = _range_bar(quote.low_24h, quote.high_24h, quote.price)
-        lines.append(
-            f"{t(lang, 'range_label')}: {fmt_price(quote.low_24h, quote.currency)} {bar} {fmt_price(quote.high_24h, quote.currency)}"
+        meta.append(
+            f"{t(lang, 'range_label')} {fmt_price(quote.low_24h, quote.currency)} – {fmt_price(quote.high_24h, quote.currency)}"
         )
     if quote.volume_24h:
-        lines.append(f"{t(lang, 'volume_label')}: {fmt_volume(quote.volume_24h, quote.currency)}")
+        meta.append(f"{t(lang, 'volume_label')} {fmt_volume(quote.volume_24h, quote.currency)}")
+    if meta:
+        lines.append(f"<i>{' · '.join(meta)}</i>")
 
     if tech:
-        trend_txt = t(lang, f"trend_{tech.trend_code}")
-        summary_parts: list[str] = [f"{t(lang, 'trend_label')}: <b>{trend_txt}</b>"]
+        bits: list[str] = [t(lang, f"trend_{tech.trend_code}")]
         if tech.rsi_14 is not None:
             if tech.rsi_14 >= 72:
-                summary_parts.append(t(lang, "zone_overbought"))
+                bits.append(t(lang, "zone_overbought"))
             elif tech.rsi_14 <= 28:
-                summary_parts.append(t(lang, "zone_oversold"))
-        if tech.volume_ratio is not None and tech.volume_ratio >= 1.8:
-            summary_parts.append(t(lang, "vol_spike_txt", vol=f"{tech.volume_ratio:.1f}"))
-        lines.append("")
-        lines.append(" • ".join(summary_parts))
+                bits.append(t(lang, "zone_oversold"))
         if tech.support and tech.resistance:
-            lines.append(
-                f"{t(lang, 'sr_label')}: {fmt_price(tech.support, quote.currency)} – {fmt_price(tech.resistance, quote.currency)}"
+            bits.append(
+                f"{t(lang, 'sr_label')} {fmt_price(tech.support, quote.currency)} – {fmt_price(tech.resistance, quote.currency)}"
             )
+        lines.append(" · ".join(bits))
 
     return "\n".join(lines)
 
 
 def format_multi_quotes(quotes: list[AssetQuote], missing: list[str], lang: str = "en") -> str:
-    lines = [t(lang, "multi_title", count=len(quotes)), ""]
+    lines: list[str] = []
     for q in quotes:
         disp = localize_display(q, lang)
-        dot = "🟢" if q.change_pct > 0 else ("🔴" if q.change_pct < 0 else "⚪")
-        sign = "+" if q.change_pct > 0 else ""
-        lines.append(f"{dot} <b>{disp}</b>  <b>{fmt_price(q.price, q.currency)}</b>  ({sign}{q.change_pct:.2f}%)")
+        lines.append(f"<b>{disp}</b>  {fmt_price(q.price, q.currency)}  {fmt_pct(q.change_pct)}")
     if missing:
-        lines.append("\n" + t(lang, "not_found_list", items=", ".join(missing)))
+        lines.append("\n<i>" + t(lang, "not_found_list", items=", ".join(missing)) + "</i>")
     return "\n".join(lines)
 
 
 def format_alert_condition(alert: AlertRecord, currency: str = "USD") -> str:
     if alert.condition == "above":
-        return f"⬆️ ≥ {fmt_price(alert.target_value, currency)}"
+        return f"≥ {fmt_price(alert.target_value, currency)}"
     if alert.condition == "below":
-        return f"⬇️ ≤ {fmt_price(alert.target_value, currency)}"
+        return f"≤ {fmt_price(alert.target_value, currency)}"
     if alert.condition == "pct_up":
-        return f"📈 +{alert.target_value:g}% ({fmt_price(alert.base_price, currency)})"
+        return f"+{alert.target_value:g}% ({fmt_price(alert.base_price, currency)})"
     if alert.condition == "pct_down":
-        return f"📉 -{alert.target_value:g}% ({fmt_price(alert.base_price, currency)})"
-    return f"↕️ ±{alert.target_value:g}% ({fmt_price(alert.base_price, currency)})"
+        return f"-{alert.target_value:g}% ({fmt_price(alert.base_price, currency)})"
+    return f"±{alert.target_value:g}% ({fmt_price(alert.base_price, currency)})"
 
 
 def format_triggered_alert(event: TriggeredAlertEvent, lang: str = "en") -> str:
@@ -144,7 +136,7 @@ def format_triggered_alert(event: TriggeredAlertEvent, lang: str = "en") -> str:
         id=a.id,
         display=localize_display(q, lang),
         price=fmt_price(q.price, q.currency),
-        pct=fmt_pct(q.change_pct),
+        pct=fmt_pct_short(q.change_pct),
         cond=format_alert_condition(a, q.currency),
         reason=event.reason,
         note=note,
@@ -153,48 +145,23 @@ def format_triggered_alert(event: TriggeredAlertEvent, lang: str = "en") -> str:
 
 def format_anomaly_single(event: AnomalyEvent, lang: str = "en") -> str:
     q = event.quote
-    vol_str = (
-        f" • {t(lang, 'vol_spike_txt', vol=f'{event.tech.volume_ratio:.1f}')}"
-        if event.tech.volume_ratio and event.tech.volume_ratio >= 1.6
-        else ""
-    )
-    title = (
-        ("🚀 <b>SERT YÜKSELİŞ</b>" if lang == "tr" else "🚀 <b>SHARP RALLY</b>")
-        if event.direction == "up"
-        else ("⚠️ <b>SERT DÜŞÜŞ</b>" if lang == "tr" else "⚠️ <b>SHARP DROP</b>")
-    )
     return (
-        f"{title}\n\n"
-        f"<b>{localize_display(q, lang)}</b>: <b>{fmt_price(q.price, q.currency)}</b> ({fmt_pct(q.change_pct)})\n"
-        f"⚡ <b>{event.bar_move_pct:+.1f}%</b>{vol_str}"
+        f"<b>{localize_display(q, lang)}</b>  {fmt_price(q.price, q.currency)}  {fmt_pct_short(q.change_pct)}\n"
+        f"<i>{event.bar_move_pct:+.1f}%</i>"
     )
 
 
 def format_anomaly_wave(events: list[AnomalyEvent], direction: str, lang: str = "en") -> str:
-    if lang == "tr":
-        header = "🌊 <b>PİYASA GENELİ YÜKSELİŞ DALGASI</b>" if direction == "up" else "🌊 <b>PİYASA GENELİ SATIŞ DALGASI</b>"
-        sub = f"<i>{len(events)} varlık aynı yönde sert hareket etti:</i>\n"
-    else:
-        header = "🌊 <b>BROAD RALLY WAVE</b>" if direction == "up" else "🌊 <b>BROAD SELL-OFF WAVE</b>"
-        sub = f"<i>{len(events)} tracked assets moved sharply together:</i>\n"
-    lines = [header, sub]
+    title = (
+        ("<b>Piyasa Geneli Yükseliş</b>" if direction == "up" else "<b>Piyasa Geneli Satış</b>")
+        if lang == "tr"
+        else ("<b>Broad Market Rally</b>" if direction == "up" else "<b>Broad Market Sell-Off</b>")
+    )
+    lines = [title, ""]
     for ev in sorted(events, key=lambda e: abs(e.bar_move_pct), reverse=True):
         q = ev.quote
-        lines.append(
-            f"• <b>{localize_display(q, lang)}:</b> {fmt_price(q.price, q.currency)} ({ev.bar_move_pct:+.1f}%)"
-        )
+        lines.append(f"<b>{localize_display(q, lang)}</b>  {fmt_price(q.price, q.currency)}  {ev.bar_move_pct:+.1f}%")
     return "\n".join(lines)
-
-
-RADAR_SECTION_ORDER = ("crypto", "us", "bist", "fx_gold")
-
-
-def _severity_badge(intensity: float, lang: str) -> str:
-    if intensity >= 75:
-        return t(lang, "sev_extreme")
-    if intensity >= 50:
-        return t(lang, "sev_strong")
-    return t(lang, "sev_notable")
 
 
 def filter_radar_items(
@@ -209,10 +176,10 @@ def filter_radar_items(
             if counts.get(m, 0) < 3:
                 selected.append(it)
                 counts[m] = counts.get(m, 0) + 1
-            if len(selected) >= 8:
+            if len(selected) >= 6:
                 break
         return selected
-    return [it for it in pool if it.quote.market == market_filter][:8]
+    return [it for it in pool if it.quote.market == market_filter][:6]
 
 
 def format_radar_report(
@@ -221,48 +188,36 @@ def format_radar_report(
     lang: str = "en",
     tz_name: str = "UTC",
     include_bist: bool = True,
+    is_push: bool = False,
 ) -> str:
+    """Zen minimal typography: zero emoji soup, zero clutter, instant readability."""
     now_str = datetime.now(ZoneInfo(tz_name)).strftime("%H:%M")
-    filter_title = t(lang, f"m_{market_filter}")
-    lines = [
-        f"{t(lang, 'radar_title')}  •  <i>{filter_title} ({now_str})</i>",
-        "━━━━━━━━━━━━━━━━━━━━",
-    ]
+    blocks: list[str] = []
+
     if report.regime_shock_key and market_filter in ("all", "crypto"):
-        lines.append(t(lang, report.regime_shock_key, **report.regime_shock_params))
-        lines.append("")
+        blocks.append(t(lang, report.regime_shock_key, **report.regime_shock_params))
 
     visible = filter_radar_items(report, market_filter, include_bist=include_bist)
-    if not visible:
-        lines.append(t(lang, "radar_calm"))
-        return "\n".join(lines)
+    if not visible and not blocks:
+        return f"<b>{t(lang, 'radar_title')}</b>  <i>{now_str}</i>\n\n{t(lang, 'radar_calm')}"
 
-    grouped: dict[str, list[MarketAnomalyItem]] = {}
+    # For manual view or multi-item digest, include a quiet 1-line header; for single-item push, go straight to the signal!
+    if not is_push or len(visible) > 1:
+        blocks.insert(0, f"<b>{t(lang, 'radar_title')}</b>  <i>{now_str}</i>")
+
     for it in visible:
-        grouped.setdefault(it.quote.market, []).append(it)
+        q = it.quote
+        name = localize_display(q, lang)
+        lbl = t(lang, it.label_key, **it.label_params)
+        item_lines = [
+            f"<b>{name}</b>  {fmt_price(q.price, q.currency)}  {fmt_pct_short(q.change_pct)}",
+            lbl,
+        ]
+        if it.headline:
+            item_lines.append(f"<i>{html.escape(it.headline)}</i>")
+        blocks.append("\n".join(item_lines))
 
-    for m_key in RADAR_SECTION_ORDER:
-        section_items = grouped.get(m_key)
-        if not section_items:
-            continue
-        lines.append(f"<b>{t(lang, f'sec_{m_key}')}</b>  <i>({len(section_items)})</i>")
-        for it in section_items:
-            q = it.quote
-            dot = "🟢" if q.change_pct >= 0 else "🔴"
-            sign = "+" if q.change_pct > 0 else ""
-            short_name = localize_display(q, lang).replace("/USDT", "")
-            sev = _severity_badge(it.intensity, lang)
-            lbl = t(lang, it.label_key, **it.label_params)
-            lines.append(
-                f"{dot} <b>{short_name}</b>  {fmt_price(q.price, q.currency)}  <b>{sign}{q.change_pct:.1f}%</b>  <i>[{sev}]</i>\n"
-                f"   ↳ {lbl}"
-            )
-            if it.headline:
-                lines.append(f"   📰 <i>{html.escape(it.headline)}</i>")
-        lines.append("")
-
-    lines.append(t(lang, "radar_footer"))
-    return "\n".join(lines).strip()
+    return "\n\n".join(blocks)
 
 
 def format_settings(s: UserSettings) -> str:
@@ -270,7 +225,7 @@ def format_settings(s: UserSettings) -> str:
     sens = t(lang, f"sens_{s.sensitivity}")
     radar = t(lang, "on") if s.market_radar_enabled else t(lang, "off")
     brief = f"{t(lang, 'on')} ({s.briefing_hours})" if s.briefing_enabled else t(lang, "off")
-    quiet = f"🌙 {s.quiet_hours}" if s.quiet_hours else t(lang, "off")
+    quiet = s.quiet_hours if s.quiet_hours else t(lang, "off")
     return "\n".join([
         t(lang, "settings_title"),
         "",

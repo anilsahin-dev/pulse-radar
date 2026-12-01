@@ -10,7 +10,7 @@ from bot.i18n import t
 from bot.providers.macro import MacroService, describe_vix
 from bot.providers.models import AssetQuote
 from bot.providers.price_service import PriceService
-from bot.telegram_ui.formatters import fmt_pct, fmt_price, localize_display
+from bot.telegram_ui.formatters import fmt_pct_short, fmt_price, localize_display
 
 PULSE_TR = ("BTC", "GRAM", "BRENT", "USD", "XU100", "SP500")
 PULSE_EN = ("BTC", "ONS", "BRENT", "EURUSD", "SP500", "NASDAQ")
@@ -27,7 +27,7 @@ async def build_briefing_text(
     settings = await db.get_settings(chat_id)
     lang = settings.language
     now_local = datetime.now(ZoneInfo(tz_name))
-    header = f"{t(lang, 'cockpit_title')}  <i>({now_local.strftime('%d.%m.%Y %H:%M')})</i>"
+    header = f"{t(lang, 'cockpit_title')}  <i>{now_local.strftime('%d.%m.%Y %H:%M')}</i>"
 
     macro_svc = MacroService(prices)
     radar_inst = radar or MarketRadar(prices)
@@ -80,70 +80,60 @@ async def build_briefing_text(
         if not noteworthy:
             return None
 
-    parts: list[str] = [header, "━━━━━━━━━━━━━━━━━━━━"]
+    blocks: list[str] = [header]
 
-    # 1. Market Psychology / Macro
-    psych_lines: list[str] = [t(lang, "cockpit_psych")]
+    # 1. Macro one-liner + sentiment
+    macro_bits: list[str] = []
     if macro.vix:
-        psych_lines.append(
-            t(
-                lang,
-                "cockpit_vix",
-                val=f"{macro.vix.price:.1f}",
-                desc=describe_vix(macro.vix.price, lang),
-                pct=fmt_pct(macro.vix.change_pct),
-            )
-        )
-    if macro.crypto_fng_value is not None:
-        fng_emoji = "😱" if macro.crypto_fng_value <= 25 else ("🤑" if macro.crypto_fng_value >= 75 else "😐")
-        fng_lbl = t(lang, f"fng_{macro.crypto_fng_raw}") if macro.crypto_fng_raw else ""
-        psych_lines.append(
-            t(lang, "cockpit_fng", emoji=fng_emoji, label=fng_lbl, val=macro.crypto_fng_value)
-        )
+        macro_bits.append(f"VIX {macro.vix.price:.1f} ({describe_vix(macro.vix.price, lang)})")
     if macro.dxy:
-        psych_lines.append(t(lang, "cockpit_dxy", val=f"{macro.dxy.price:.2f}", pct=fmt_pct(macro.dxy.change_pct)))
+        macro_bits.append(f"DXY {macro.dxy.price:.2f}")
     if macro.us10y:
-        psych_lines.append(t(lang, "cockpit_us10y", val=f"{macro.us10y.price:.2f}", pct=fmt_pct(macro.us10y.change_pct)))
-    if len(psych_lines) > 1:
-        parts.append("\n".join(psych_lines))
+        macro_bits.append(f"US10Y {macro.us10y.price:.2f}%")
+    macro_lines: list[str] = []
+    if macro_bits:
+        macro_lines.append(" · ".join(macro_bits))
+    if macro.crypto_fng_value is not None:
+        fng_lbl = t(lang, f"fng_{macro.crypto_fng_raw}") if macro.crypto_fng_raw else ""
+        macro_lines.append(t(lang, "cockpit_fng", label=fng_lbl, val=macro.crypto_fng_value))
+    if macro_lines:
+        blocks.append("<i>" + "\n".join(macro_lines) + "</i>")
 
-    # 2. Core Markets Pulse
-    pulse_lines: list[str] = ["\n" + t(lang, "cockpit_markets")]
+    # 2. Core markets
+    market_lines: list[str] = []
     for q in pulse_quotes:
         if q:
-            disp = localize_display(q, lang)
-            pulse_lines.append(f"• <b>{disp}:</b> {fmt_price(q.price, q.currency)} ({fmt_pct(q.change_pct)})")
-    parts.append("\n".join(pulse_lines))
+            market_lines.append(f"<b>{localize_display(q, lang)}</b>  {fmt_price(q.price, q.currency)}  {fmt_pct_short(q.change_pct)}")
+    if market_lines:
+        blocks.append("\n".join(market_lines))
 
-    # 3. Top 3 Market Anomalies
+    # 3. Top 3 anomalies
     if radar_report and radar_report.items:
-        anom_lines = ["\n" + t(lang, "cockpit_anomalies")]
+        anom_lines = [t(lang, "cockpit_anomalies")]
         for it in radar_report.items[:3]:
             q = it.quote
-            disp = localize_display(q, lang)
             lbl = t(lang, it.label_key, **it.label_params)
-            anom_lines.append(f"• <b>{disp}:</b> {fmt_price(q.price, q.currency)} ({fmt_pct(q.change_pct)}) — {lbl}")
-        parts.append("\n".join(anom_lines))
+            anom_lines.append(f"<b>{localize_display(q, lang)}</b>  {fmt_price(q.price, q.currency)}  {fmt_pct_short(q.change_pct)} · <i>{lbl}</i>")
+        blocks.append("\n".join(anom_lines))
 
-    # 4. Personal Watchlist
+    # 4. Watchlist
     watchlist = await db.get_watchlist(chat_id)
     if watchlist:
         wl_quotes_raw = await asyncio.gather(*(prices.get_quote(w.symbol) for w in watchlist))
         wl_quotes: list[AssetQuote] = [q for q in wl_quotes_raw if q is not None]
         if wl_quotes:
-            wl_lines = ["\n" + t(lang, "cockpit_watchlist", count=len(wl_quotes))]
+            wl_lines = [t(lang, "cockpit_watchlist")]
             for q in sorted(wl_quotes, key=lambda x: x.change_pct, reverse=True)[:6]:
-                disp = localize_display(q, lang)
-                wl_lines.append(f"• <b>{disp}:</b> {fmt_price(q.price, q.currency)} ({fmt_pct(q.change_pct)})")
-            parts.append("\n".join(wl_lines))
+                wl_lines.append(f"<b>{localize_display(q, lang)}</b>  {fmt_price(q.price, q.currency)}  {fmt_pct_short(q.change_pct)}")
+            blocks.append("\n".join(wl_lines))
 
-    # 5. Approaching Alerts
+    # 5. Approaching alerts
     if near_alerts:
-        near_lines = [
-            f"• {'⬆️' if a.condition == 'above' else '⬇️'} <b>{localize_display(q, lang)}</b>: "
-            f"{fmt_price(q.price, q.currency)} → {fmt_price(a.target_value, q.currency)} ({dist:.1f}%)"
-            for a, q, dist in near_alerts
-        ]
-        parts.append("\n" + t(lang, "cockpit_near") + "\n" + "\n".join(near_lines))
+        near_lines = [t(lang, "cockpit_near")]
+        for a, q, dist in near_alerts:
+            near_lines.append(
+                f"<b>{localize_display(q, lang)}</b>  {fmt_price(q.price, q.currency)} → {fmt_price(a.target_value, q.currency)} ({dist:.1f}%)"
+            )
+        blocks.append("\n".join(near_lines))
 
-    return "\n".join(parts)
+    return "\n\n".join(blocks)

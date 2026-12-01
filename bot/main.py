@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from collections import defaultdict
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -24,29 +25,29 @@ from bot.telegram_ui.formatters import (
     format_anomaly_wave,
     format_radar_report,
     format_triggered_alert,
-    localize_display,
 )
 from bot.telegram_ui.handlers import build_router
-from bot.telegram_ui.keyboards import alert_triggered_keyboard, cockpit_keyboard, quote_keyboard, radar_keyboard
 
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
 )
-# Silence noisy per-request HTTP & healthcheck logs so real events stand out
 logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
 logging.getLogger("aiohttp.access").setLevel(logging.WARNING)
 logger = logging.getLogger("pulse-radar")
 
 BOT_COMMANDS = [
-    BotCommand(command="radar", description="Autonomous Market Anomaly Radar / Anomali Radarı"),
-    BotCommand(command="pulse", description="Investor Cockpit & Macro Pulse / Piyasa Özeti"),
-    BotCommand(command="price", description="Single or Multi-Ticker Quote / Fiyat Sorgu"),
-    BotCommand(command="alerts", description="Manage Price Alerts / Alarmlarım"),
-    BotCommand(command="settings", description="Sensitivity, Quiet Hours & Language / Ayarlar"),
-    BotCommand(command="lang", description="Switch EN / TR Language"),
+    BotCommand(command="radar", description="Market Movers / Piyasa Hareketleri"),
+    BotCommand(command="pulse", description="Market Pulse / Piyasa Özeti"),
+    BotCommand(command="price", description="Single or Multi-Ticker Quote"),
+    BotCommand(command="alerts", description="Active Alerts"),
+    BotCommand(command="settings", description="Settings / Ayarlar"),
+    BotCommand(command="lang", description="Switch EN / TR"),
 ]
+
+# Calm pacing: never ping user with autonomous radar more than once every 30 minutes (unless market-wide shock)
+GLOBAL_PUSH_PACING_SECONDS = 1800
 
 
 async def _start_health_server(port: int) -> web.AppRunner:
@@ -68,11 +69,7 @@ async def _dispatch_scan_result(bot: Bot, db: Database, result: ScanResult) -> N
     for ev in result.triggered_alerts:
         try:
             s = await db.get_settings(ev.alert.chat_id)
-            await bot.send_message(
-                ev.alert.chat_id,
-                format_triggered_alert(ev, lang=s.language),
-                reply_markup=alert_triggered_keyboard(ev.alert.id, ev.quote.symbol, ev.is_one_shot, lang=s.language),
-            )
+            await bot.send_message(ev.alert.chat_id, format_triggered_alert(ev, lang=s.language))
         except Exception as exc:
             logger.error("Failed sending alert #%d: %s", ev.alert.id, exc)
 
@@ -87,11 +84,7 @@ async def _dispatch_scan_result(bot: Bot, db: Database, result: ScanResult) -> N
                 await bot.send_message(chat_id, format_anomaly_wave(events, direction, lang=s.language))
             else:
                 for ev in events:
-                    await bot.send_message(
-                        chat_id,
-                        format_anomaly_single(ev, lang=s.language),
-                        reply_markup=quote_keyboard(ev.quote.symbol, True, lang=s.language),
-                    )
+                    await bot.send_message(chat_id, format_anomaly_single(ev, lang=s.language))
         except Exception as exc:
             logger.error("Failed sending anomaly to %d: %s", chat_id, exc)
 
@@ -99,9 +92,9 @@ async def _dispatch_scan_result(bot: Bot, db: Database, result: ScanResult) -> N
         try:
             s = await db.get_settings(dead.chat_id)
             msg = (
-                f"⚠️ <code>{dead.symbol}</code> için üst üste veri alınamadı; otomatik duraklatıldı."
+                f"{dead.symbol} için veri alınamadı; otomatik duraklatıldı."
                 if s.language == "tr"
-                else f"⚠️ Could not fetch data for <code>{dead.symbol}</code> repeatedly; auto-paused."
+                else f"Could not fetch data for {dead.symbol}; auto-paused."
             )
             await bot.send_message(dead.chat_id, msg)
         except Exception as exc:
@@ -135,10 +128,11 @@ async def _radar_loop(
     radar: MarketRadar,
     tz_name: str,
     enable_bist: bool,
-    interval_seconds: int = 300,
+    interval_seconds: int = 900,  # Calm 15-minute scan rhythm
 ) -> None:
-    logger.info("Starting autonomous market radar (every %ds)", interval_seconds)
-    await asyncio.sleep(20)
+    logger.info("Starting autonomous market radar (every %ds, pacing %ds)", interval_seconds, GLOBAL_PUSH_PACING_SECONDS)
+    last_push_by_chat: dict[int, float] = {}
+    await asyncio.sleep(30)
     while True:
         try:
             chat_ids = await db.list_all_chat_ids()
@@ -157,8 +151,13 @@ async def _radar_loop(
                     if has_shock:
                         await radar.mark_sent("REGIME_SHOCK", "regime_shock", 0.0, 0)
                     sent_any_symbols: set[str] = set()
+                    now_mono = time.monotonic()
                     for s in eligible:
-                        min_intensity = SENSITIVITY_PUSH_FLOOR.get(s.sensitivity, 68.0)
+                        # Respect calm pacing unless there is a true market-wide shock
+                        last_p = last_push_by_chat.get(s.chat_id, 0.0)
+                        if not has_shock and (now_mono - last_p) < GLOBAL_PUSH_PACING_SECONDS:
+                            continue
+                        min_intensity = SENSITIVITY_PUSH_FLOOR.get(s.sensitivity, 70.0)
                         inc_bist = enable_bist and (s.language == "tr")
                         strong_items = [it for it in report.items if it.intensity >= min_intensity]
                         if not strong_items and not has_shock:
@@ -178,11 +177,12 @@ async def _radar_loop(
                         for it in visible:
                             sent_any_symbols.add(it.quote.symbol)
                             await radar.mark_sent(it.quote.symbol, it.kind, it.quote.price, it.tech.last_candle_ts)
-                        top_syms = [(it.quote.symbol, localize_display(it.quote, s.language)) for it in visible[:4]]
-                        msg = format_radar_report(filtered_report, "all", lang=s.language, tz_name=tz_name, include_bist=inc_bist)
-                        kb = radar_keyboard("all", top_syms, lang=s.language, include_bist=inc_bist)
+                        msg = format_radar_report(
+                            filtered_report, "all", lang=s.language, tz_name=tz_name, include_bist=inc_bist, is_push=True
+                        )
                         try:
-                            await bot.send_message(s.chat_id, msg, reply_markup=kb)
+                            await bot.send_message(s.chat_id, msg)
+                            last_push_by_chat[s.chat_id] = now_mono
                         except Exception as exc:
                             logger.error("Failed sending radar report to %d: %s", s.chat_id, exc)
                     if sent_any_symbols or has_shock:
@@ -216,10 +216,10 @@ async def _briefing_loop(
                             db, prices, chat_id, tz_name=tz_name, radar=radar, only_if_noteworthy=True
                         )
                         if text:
-                            await bot.send_message(chat_id, text, reply_markup=cockpit_keyboard(s.language))
-                            logger.info("Scheduled cockpit sent to %d (%s)", chat_id, slot_key)
+                            await bot.send_message(chat_id, text)
+                            logger.info("Scheduled pulse sent to %d (%s)", chat_id, slot_key)
                         else:
-                            logger.info("Scheduled cockpit skipped for %d (%s: markets calm)", chat_id, slot_key)
+                            logger.info("Scheduled pulse skipped for %d (%s: markets calm)", chat_id, slot_key)
                         await db.mark_briefing_sent(chat_id, slot_key)
         except asyncio.CancelledError:
             raise
@@ -270,7 +270,7 @@ async def run() -> None:
                 bot, db, engine, {"bist", "us", "fx_gold"}, settings.traditional_scan_seconds, "traditional"
             )
         ),
-        asyncio.create_task(_radar_loop(bot, db, radar, settings.tz, settings.enable_bist, 300)),
+        asyncio.create_task(_radar_loop(bot, db, radar, settings.tz, settings.enable_bist, 900)),
         asyncio.create_task(_briefing_loop(bot, db, prices, radar, settings.tz)),
     ]
 

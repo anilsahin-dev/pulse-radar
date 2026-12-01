@@ -137,8 +137,8 @@ class TestIndicatorsAndAlerts(unittest.TestCase):
         self.assertGreater(extreme_score, 75.0)
         self.assertLess(mild_score, 30.0)
 
-        self.assertIn("Anomaly Radar", t("en", "btn_radar"))
-        self.assertIn("Anomali Radarı", t("tr", "btn_radar"))
+        self.assertEqual(t("en", "btn_radar"), "Movers")
+        self.assertEqual(t("tr", "btn_radar"), "Hareketler")
 
     def test_self_calibrating_7d_impact_model(self) -> None:
         # 1. Volatile asset (7d P98 ~ 4%) making a 2.5% mid-range bounce -> MUST BE REJECTED!

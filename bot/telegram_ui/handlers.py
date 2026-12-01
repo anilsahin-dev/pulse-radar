@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import html
 import re
-from datetime import datetime, timedelta, timezone
 from typing import Any, Awaitable, Callable
 
 from aiogram import BaseMiddleware, F, Router
@@ -17,8 +16,7 @@ from bot.engine.radar import MarketRadar
 from bot.i18n import t
 from bot.providers.price_service import PriceService
 from bot.telegram_ui.formatters import (
-    filter_radar_items,
-    fmt_pct,
+    fmt_pct_short,
     fmt_price,
     format_alert_condition,
     format_multi_quotes,
@@ -32,11 +30,7 @@ from bot.telegram_ui.keyboards import (
     ALL_BRIEF_BTNS,
     ALL_RADAR_BTNS,
     ALL_SETTINGS_BTNS,
-    alerts_list_keyboard,
-    cockpit_keyboard,
     main_reply_keyboard,
-    quote_keyboard,
-    radar_keyboard,
     settings_keyboard,
 )
 
@@ -78,12 +72,6 @@ def build_router(
     mw = OwnerOnlyMiddleware(allowed_chat_ids)
     router.message.middleware(mw)
     router.callback_query.middleware(mw)
-
-    def _radar_markup(report, active_filter: str, lang: str):
-        inc_bist = enable_bist and (lang == "tr")
-        visible = filter_radar_items(report, active_filter, include_bist=inc_bist)
-        top_syms = [(it.quote.symbol, localize_display(it.quote, lang)) for it in visible[:4]]
-        return radar_keyboard(active_filter, top_syms, lang=lang, include_bist=inc_bist)
 
     async def _send_single_quote(message: Message, raw_symbol: str, with_tech: bool = False) -> None:
         s = await db.get_settings(message.chat.id)
@@ -142,21 +130,6 @@ def build_router(
             )
         )
 
-    async def _render_alerts_list(chat_id: int) -> tuple[str, Any]:
-        s = await db.get_settings(chat_id)
-        lang = s.language
-        alerts = await db.list_alerts(chat_id, active_only=True)
-        if not alerts:
-            return t(lang, "alerts_empty"), None
-        lines = [t(lang, "alerts_title", count=len(alerts)), ""]
-        for a in alerts:
-            curr = "TRY" if a.market == "bist" or a.symbol in ("GRAM", "CEYREK", "USDTRY", "EURTRY", "GBPTRY") else "USD"
-            clean_sym = a.symbol.replace("USDT", "").replace(".IS", "")
-            note = f" — <i>{html.escape(a.note)}</i>" if a.note else ""
-            lines.append(f"• <b>#{a.id} {clean_sym}</b> {format_alert_condition(a, curr)}{note}")
-        lines.append("\n" + t(lang, "alerts_del_hint"))
-        return "\n".join(lines), alerts_list_keyboard(alerts)
-
     @router.message(Command("start", "help"))
     async def cmd_start(message: Message) -> None:
         s = await db.get_settings(message.chat.id)
@@ -168,7 +141,8 @@ def build_router(
         s = await db.get_settings(message.chat.id)
         new_lang = "en" if s.language == "tr" else "tr"
         await db.update_settings(message.chat.id, language=new_lang)
-        await message.answer(t(new_lang, "lang_switched"), reply_markup=main_reply_keyboard(new_lang))
+        kb = main_reply_keyboard(new_lang) if message.chat.type == "private" else None
+        await message.answer(t(new_lang, "lang_switched"), reply_markup=kb)
 
     @router.message(Command("fiyat", "p", "price"))
     async def cmd_price(message: Message) -> None:
@@ -190,33 +164,43 @@ def build_router(
         cached = radar.get_cached_report(max_age_seconds=90)
         if cached is not None:
             await message.answer(
-                format_radar_report(cached, "all", lang=lang, tz_name=tz_name, include_bist=inc_bist),
-                reply_markup=_radar_markup(cached, "all", lang),
+                format_radar_report(cached, "all", lang=lang, tz_name=tz_name, include_bist=inc_bist, is_push=False)
             )
             return
         wait_msg = await message.answer(t(lang, "radar_scanning"))
         report = await radar.scan(include_bist=enable_bist, for_alert=False)
         await wait_msg.edit_text(
-            format_radar_report(report, "all", lang=lang, tz_name=tz_name, include_bist=inc_bist),
-            reply_markup=_radar_markup(report, "all", lang),
+            format_radar_report(report, "all", lang=lang, tz_name=tz_name, include_bist=inc_bist, is_push=False)
         )
 
     @router.message(Command("alarm", "a"))
     async def cmd_alarm(message: Message) -> None:
         parts = (message.text or "").split(maxsplit=1)
         if len(parts) < 2:
-            await message.answer("Example: <code>btc above 95000 take profit</code> / <code>thyao 280 altı alım</code>")
+            await message.answer("Example: <code>btc above 95000 take profit</code>")
             return
         intent = parse_user_text(parts[1])
         if not isinstance(intent, AlertIntent):
-            await message.answer("❌ Could not parse alert. Example: <code>btc above 95000</code>")
+            await message.answer("Example: <code>btc above 95000</code>")
             return
         await _create_alert_from_intent(message, intent)
 
     @router.message(Command("alarmlar", "alerts"))
     async def cmd_alerts(message: Message) -> None:
-        text, kb = await _render_alerts_list(message.chat.id)
-        await message.answer(text, reply_markup=kb)
+        s = await db.get_settings(message.chat.id)
+        lang = s.language
+        alerts = await db.list_alerts(message.chat.id, active_only=True)
+        if not alerts:
+            await message.answer(t(lang, "alerts_empty"))
+            return
+        lines = [t(lang, "alerts_title", count=len(alerts)), ""]
+        for a in alerts:
+            curr = "TRY" if a.market == "bist" or a.symbol in ("GRAM", "CEYREK", "USDTRY", "EURTRY", "GBPTRY") else "USD"
+            clean_sym = a.symbol.replace("USDT", "").replace(".IS", "")
+            note = f" · <i>{html.escape(a.note)}</i>" if a.note else ""
+            lines.append(f"<b>#{a.id} {clean_sym}</b>  {format_alert_condition(a, curr)}{note}")
+        lines.append("\n<i>" + t(lang, "alerts_del_hint") + "</i>")
+        await message.answer("\n".join(lines))
 
     @router.message(Command("sil", "del"))
     async def cmd_delete_alert(message: Message) -> None:
@@ -226,7 +210,7 @@ def build_router(
             await message.answer("Usage: <code>/del 3</code>")
             return
         ok = await db.delete_alert(message.chat.id, int(parts[1]))
-        await message.answer(t(s.language, "alert_deleted") if ok else "❌ Not found.")
+        await message.answer(t(s.language, "alert_deleted") if ok else "Not found.")
 
     @router.message(Command("izle", "watch"))
     async def cmd_watch(message: Message) -> None:
@@ -241,7 +225,7 @@ def build_router(
             q = await prices.get_quote(sym)
             if q and await db.add_watchlist(message.chat.id, q.symbol, q.market):
                 added.append(localize_display(q, s.language))
-        await message.answer("⭐ " + (", ".join(added) if added else "Already watching / not found."))
+        await message.answer(", ".join(added) if added else "Already watching / not found.")
 
     @router.message(Command("cikar", "unwatch"))
     async def cmd_unwatch(message: Message) -> None:
@@ -251,181 +235,32 @@ def build_router(
         q = await prices.get_quote(parts[1].strip())
         sym = q.symbol if q else parts[1].strip().upper()
         ok = await db.remove_watchlist(message.chat.id, sym)
-        await message.answer(f"🗑 <code>{sym}</code>" if ok else "❌ Not found.")
+        await message.answer(f"Removed {sym}." if ok else "Not found.")
 
     @router.message(Command("liste", "watchlist"))
     async def cmd_watchlist(message: Message) -> None:
         s = await db.get_settings(message.chat.id)
         items = await db.get_watchlist(message.chat.id)
         if not items:
-            await message.answer("👀 Watchlist is empty. Use <code>/watch btc nvda</code>.")
+            await message.answer("Watchlist is empty.")
             return
         quotes = await asyncio.gather(*(prices.get_quote(w.symbol) for w in items))
-        lines = [t(s.language, "cockpit_watchlist", count=len(items)), ""]
+        lines = [t(s.language, "cockpit_watchlist"), ""]
         for w, q in zip(items, quotes):
             if q:
-                lines.append(f"• <b>{localize_display(q, s.language)}:</b> {fmt_price(q.price, q.currency)} ({fmt_pct(q.change_pct)})")
+                lines.append(f"<b>{localize_display(q, s.language)}</b>  {fmt_price(q.price, q.currency)}  {fmt_pct_short(q.change_pct)}")
         await message.answer("\n".join(lines))
 
     @router.message(Command("ozet", "brief", "pulse"))
     async def cmd_briefing(message: Message) -> None:
-        s = await db.get_settings(message.chat.id)
         text = await build_briefing_text(db, prices, message.chat.id, tz_name=tz_name, radar=radar)
-        await message.answer(text, reply_markup=cockpit_keyboard(s.language))
+        if text:
+            await message.answer(text)
 
     @router.message(Command("ayarlar", "settings"))
     async def cmd_settings(message: Message) -> None:
         s = await db.get_settings(message.chat.id)
         await message.answer(format_settings(s), reply_markup=settings_keyboard(s))
-
-    # --- Callback Queries ---
-    @router.callback_query(F.data == "cockpit:refresh")
-    async def cb_cockpit_refresh(cb: CallbackQuery) -> None:
-        if not cb.message:
-            return
-        s = await db.get_settings(cb.message.chat.id)
-        await cb.answer(t(s.language, "radar_refreshing"))
-        text = await build_briefing_text(db, prices, cb.message.chat.id, tz_name=tz_name, radar=radar)
-        try:
-            await cb.message.edit_text(text, reply_markup=cockpit_keyboard(s.language))
-        except Exception:
-            pass
-
-    @router.callback_query(F.data.startswith("radar:"))
-    async def cb_radar(cb: CallbackQuery) -> None:
-        if not cb.message:
-            return
-        s = await db.get_settings(cb.message.chat.id)
-        lang = s.language
-        inc_bist = enable_bist and (lang == "tr")
-        _, action, arg = (cb.data or "").split(":", 2)
-        if action == "pick":
-            await cb.answer()
-            await _send_single_quote(cb.message, arg, with_tech=True)
-            return
-        if action == "refresh":
-            await cb.answer(t(lang, "radar_refreshing"))
-            report = await radar.scan(include_bist=enable_bist, for_alert=False)
-            try:
-                await cb.message.edit_text(
-                    format_radar_report(report, arg, lang=lang, tz_name=tz_name, include_bist=inc_bist),
-                    reply_markup=_radar_markup(report, arg, lang),
-                )
-            except Exception:
-                pass
-            return
-        if action == "tab":
-            report = radar.get_cached_report(max_age_seconds=180)
-            if report is None:
-                await cb.answer(t(lang, "radar_scanning"))
-                report = await radar.scan(include_bist=enable_bist, for_alert=False)
-            else:
-                await cb.answer()
-            try:
-                await cb.message.edit_text(
-                    format_radar_report(report, arg, lang=lang, tz_name=tz_name, include_bist=inc_bist),
-                    reply_markup=_radar_markup(report, arg, lang),
-                )
-            except Exception:
-                pass
-            return
-
-    @router.callback_query(F.data.startswith("tech:"))
-    async def cb_tech(cb: CallbackQuery) -> None:
-        sym = (cb.data or "").split(":", 1)[1]
-        if not cb.message:
-            return
-        s = await db.get_settings(cb.message.chat.id)
-        quote = await prices.get_quote(sym)
-        if not quote:
-            await cb.answer("Error", show_alert=True)
-            return
-        tech = await prices.get_technicals(quote.symbol, s.sensitivity)
-        in_wl = await db.is_in_watchlist(cb.message.chat.id, quote.symbol)
-        await cb.message.edit_text(
-            format_quote(quote, tech, lang=s.language),
-            reply_markup=quote_keyboard(quote.symbol, in_wl, lang=s.language),
-        )
-        await cb.answer("✅")
-
-    @router.callback_query(F.data.startswith("wl:"))
-    async def cb_watchlist(cb: CallbackQuery) -> None:
-        _, action, sym = (cb.data or "").split(":", 2)
-        if not cb.message:
-            return
-        chat_id = cb.message.chat.id
-        s = await db.get_settings(chat_id)
-        quote = await prices.get_quote(sym)
-        if action == "add" and quote:
-            await db.add_watchlist(chat_id, quote.symbol, quote.market)
-            await cb.answer("⭐")
-            await cb.message.edit_reply_markup(reply_markup=quote_keyboard(quote.symbol, True, lang=s.language))
-        elif action == "del":
-            await db.remove_watchlist(chat_id, sym)
-            await cb.answer("🗑")
-            await cb.message.edit_reply_markup(reply_markup=quote_keyboard(sym, False, lang=s.language))
-
-    @router.callback_query(F.data.startswith("qa:"))
-    async def cb_quick_alert(cb: CallbackQuery) -> None:
-        _, kind, sym = (cb.data or "").split(":", 2)
-        if not cb.message:
-            return
-        quote = await prices.get_quote(sym)
-        if not quote:
-            await cb.answer("Error", show_alert=True)
-            return
-        cond = "above" if kind == "up5" else "below"
-        target = round(quote.price * (1.05 if kind == "up5" else 0.95), 6 if quote.price < 1 else 2)
-        s = await db.get_settings(cb.message.chat.id)
-        alert = await db.create_alert(
-            chat_id=cb.message.chat.id,
-            symbol=quote.symbol,
-            market=quote.market,
-            condition=cond,
-            target_value=target,
-            base_price=quote.price,
-            cooldown_minutes=s.cooldown_minutes,
-        )
-        await cb.answer(f"#{alert.id} → {fmt_price(target, quote.currency)}")
-
-    @router.callback_query(F.data.startswith("areact:"))
-    async def cb_reactivate_alert(cb: CallbackQuery) -> None:
-        aid = int((cb.data or "").split(":", 1)[1])
-        if not cb.message:
-            return
-        s = await db.get_settings(cb.message.chat.id)
-        ok = await db.reactivate_alert(cb.message.chat.id, aid)
-        await cb.answer(t(s.language, "alert_reactivated") if ok else "❌")
-
-    @router.callback_query(F.data.startswith("amute:"))
-    async def cb_mute_alert(cb: CallbackQuery) -> None:
-        _, mins_s, aid_s = (cb.data or "").split(":", 2)
-        if not cb.message:
-            return
-        s = await db.get_settings(cb.message.chat.id)
-        until = (datetime.now(timezone.utc) + timedelta(minutes=int(mins_s))).isoformat()
-        await db.mute_alert(cb.message.chat.id, int(aid_s), until)
-        await cb.answer(t(s.language, "alert_muted", mins=mins_s))
-
-    @router.callback_query(F.data.startswith("adel:"))
-    async def cb_del_alert(cb: CallbackQuery) -> None:
-        aid = int((cb.data or "").split(":", 1)[1])
-        if not cb.message:
-            return
-        s = await db.get_settings(cb.message.chat.id)
-        await db.delete_alert(cb.message.chat.id, aid)
-        await cb.answer(t(s.language, "alert_deleted"))
-
-    @router.callback_query(F.data.startswith("adel_list:"))
-    async def cb_del_alert_from_list(cb: CallbackQuery) -> None:
-        aid = int((cb.data or "").split(":", 1)[1])
-        if not cb.message:
-            return
-        s = await db.get_settings(cb.message.chat.id)
-        await db.delete_alert(cb.message.chat.id, aid)
-        text, kb = await _render_alerts_list(cb.message.chat.id)
-        await cb.message.edit_text(text, reply_markup=kb)
-        await cb.answer(t(s.language, "alert_deleted"))
 
     @router.callback_query(F.data.startswith("set:"))
     async def cb_settings(cb: CallbackQuery) -> None:
@@ -452,11 +287,12 @@ def build_router(
         await cb.message.edit_text(format_settings(s), reply_markup=settings_keyboard(s))
         if switched_lang:
             await cb.answer(t(s.language, "lang_switched"))
-            await cb.message.answer(t(s.language, "lang_switched"), reply_markup=main_reply_keyboard(s.language))
+            kb = main_reply_keyboard(s.language) if cb.message.chat.type == "private" else None
+            await cb.message.answer(t(s.language, "lang_switched"), reply_markup=kb)
         else:
             await cb.answer(t(s.language, "saved"))
 
-    # --- Persistent Bottom Menu Buttons (EN + TR) ---
+    # --- Minimal Bottom Menu Handlers ---
     @router.message(F.text.in_(ALL_RADAR_BTNS))
     async def btn_radar(message: Message) -> None:
         await cmd_anomaly_radar(message)
