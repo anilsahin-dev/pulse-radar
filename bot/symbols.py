@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
+
+_AMOUNT_SUFFIX_RE = re.compile(r"^\d+(?:[.,]\d+)?(?:K|M|B|T|TL|USD|EUR|TRY|GBP)?$")
 
 
 @dataclass(frozen=True)
@@ -93,6 +96,25 @@ ALIASES: dict[str, ResolvedSymbol] = {
     "SOLANA": ResolvedSymbol("SOLUSDT", "SOL/USDT", "crypto", "SOLUSDT", "USD"),
 }
 
+# Popular unambiguous US stock / ETF tickers for group free-text recognition
+POPULAR_US_TICKERS: set[str] = {
+    "NVDA", "AAPL", "MSFT", "AMZN", "GOOG", "GOOGL", "META", "TSLA",
+    "AMD", "INTC", "NFLX", "PLTR", "MSTR", "AVGO", "TSM", "SMCI",
+    "ORCL", "UBER", "PYPL", "CRWD", "PANW", "NIO", "RIVN", "LCID",
+    "GME", "AMC", "SPY", "QQQ", "IWM", "TLT", "GLD", "SLV", "SOXL",
+    "TQQQ", "JPM", "WMT", "JNJ", "LLY", "UNH", "XOM", "CVX", "LMT",
+    "RTX", "NKE", "MCD", "ADBE", "QCOM", "ASML", "HOOD", "SOFI",
+    "RKLB", "ASTS", "IONQ", "OKLO",
+}
+
+# Known symbols that collide with everyday Turkish/English chat words.
+# They still work in DMs, /price, @mentions, $cashtags, and "<sym> fiyat/kaç",
+# but will not trigger on bare unaddressed group messages.
+GROUP_AMBIGUOUS_SYMBOLS: set[str] = {
+    "ADA", "APT", "ATOM", "DOT", "ETC", "FIL", "LINK", "LOGO",
+    "MAVI", "NEAR", "OP", "POL", "PUMP", "RENDER", "TON", "UNI",
+}
+
 # Known Yahoo symbol dot-to-dash fixes (e.g. BRK.B -> BRK-B)
 YAHOO_SYMBOL_FIXES: dict[str, str] = {
     "BRK.B": "BRK-B",
@@ -102,17 +124,31 @@ YAHOO_SYMBOL_FIXES: dict[str, str] = {
 }
 
 
+def _normalize_alias_key(raw: str) -> str:
+    return raw.strip().replace("İ", "I").replace("ı", "I").upper().replace("$", "").replace("/", "")
+
+
 def resolve_symbol(raw: str) -> ResolvedSymbol | None:
     """Resolve user input into a canonical symbol + market + provider symbol."""
     if not raw:
         return None
-    cleaned = raw.strip().upper().replace("$", "").replace("/", "")
-    if not cleaned:
+    stripped = raw.strip()
+    if not stripped:
         return None
 
-    # 1. Exact alias match
-    if cleaned in ALIASES:
-        return ALIASES[cleaned]
+    # 1. Exact alias match (supports Turkish aliases like ALTIN, ÇEYREK, GÜMÜŞ, DOĞALGAZ, FAİZ)
+    alias_key = _normalize_alias_key(stripped)
+    if alias_key in ALIASES:
+        return ALIASES[alias_key]
+
+    # All real exchange/provider tickers beyond explicit Turkish aliases are pure ASCII.
+    # Check before .upper() because Python uppercases Turkish dotless 'ı' into ASCII 'I'.
+    if not stripped.isascii():
+        return None
+
+    cleaned = stripped.upper().replace("$", "").replace("/", "")
+    if not cleaned:
+        return None
 
     # 2. Explicit Yahoo FX or Index
     if cleaned.endswith("=X") or cleaned.endswith("=F"):
@@ -122,7 +158,7 @@ def resolve_symbol(raw: str) -> ResolvedSymbol | None:
         return ResolvedSymbol(cleaned, cleaned, "us", cleaned, "USD")
 
     # 3. Explicit BIST suffix (.IS)
-    if cleaned.endswith(".IS"):
+    if cleaned.endswith(".IS") and len(cleaned) > 3:
         base = cleaned[:-3]
         return ResolvedSymbol(cleaned, base, "bist", cleaned, "TRY")
 
@@ -146,8 +182,63 @@ def resolve_symbol(raw: str) -> ResolvedSymbol | None:
         fixed = YAHOO_SYMBOL_FIXES[cleaned]
         return ResolvedSymbol(fixed, fixed, "us", fixed, "USD")
 
-    # 8. Default: treat 1-6 alphanumeric (with optional -/.) as US stock ticker
-    if all(ch.isalnum() or ch in "-." for ch in cleaned) and 1 <= len(cleaned) <= 10:
+    # 8. Default: treat 1-10 ASCII alphanumeric (containing at least one letter,
+    # excluding money/magnitude strings like "$50k", "$1.5m", "500tl") as US stock ticker
+    if (
+        1 <= len(cleaned) <= 10
+        and any(ch.isalpha() for ch in cleaned)
+        and all(ch.isalnum() or ch in "-." for ch in cleaned)
+        and not _AMOUNT_SUFFIX_RE.match(cleaned)
+    ):
         return ResolvedSymbol(cleaned, cleaned, "us", cleaned, "USD")
 
     return None
+
+
+def has_explicit_symbol_syntax(raw: str) -> bool:
+    """True for unambiguous ticker syntax like $NVDA, THYAO.IS, BTCUSDT, USDTRY=X, GC=F, ^GSPC."""
+    stripped = raw.strip()
+    if not stripped or resolve_symbol(stripped) is None:
+        return False
+    if stripped.startswith("$"):
+        body = stripped[1:]
+        return bool(body) and body[0].isalpha()
+    if stripped.startswith("^"):
+        return True
+    if not stripped.isascii():
+        return False
+    up = stripped.upper()
+    if up.endswith((".IS", "=X", "=F")):
+        return True
+    if up.endswith("USDT") and len(up) > 4:
+        return True
+    return False
+
+
+def is_known_symbol(raw: str, *, allow_ambiguous: bool = True) -> bool:
+    """True if raw matches an explicit ticker format or a curated symbol/alias."""
+    stripped = raw.strip()
+    if not stripped:
+        return False
+    if has_explicit_symbol_syntax(stripped):
+        return True
+
+    alias_key = _normalize_alias_key(stripped)
+    if alias_key in ALIASES:
+        return allow_ambiguous or (alias_key not in GROUP_AMBIGUOUS_SYMBOLS)
+
+    if not stripped.isascii():
+        return False
+
+    cleaned = stripped.upper().replace("$", "").replace("/", "")
+    known = (
+        cleaned in CRYPTO_TICKERS
+        or cleaned in BIST_TICKERS
+        or cleaned in YAHOO_SYMBOL_FIXES
+        or cleaned in POPULAR_US_TICKERS
+    )
+    if not known:
+        return False
+    if not allow_ambiguous and cleaned in GROUP_AMBIGUOUS_SYMBOLS:
+        return False
+    return True

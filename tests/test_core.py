@@ -12,7 +12,8 @@ from bot.engine.radar import compute_intensity_score, evaluate_self_calibrating_
 from bot.i18n import t
 from bot.providers.indicators import build_technical_snapshot, compute_atr_pct, compute_return_zscore, compute_rsi
 from bot.providers.models import AssetQuote, Candle
-from bot.symbols import resolve_symbol
+from bot.symbols import has_explicit_symbol_syntax, is_known_symbol, resolve_symbol
+from bot.telegram_ui.handlers import extract_group_mention
 
 
 class TestSymbols(unittest.TestCase):
@@ -23,17 +24,40 @@ class TestSymbols(unittest.TestCase):
         self.assertEqual(resolve_symbol("thyao").market, "bist")
         self.assertEqual(resolve_symbol("brk.b").provider_symbol, "BRK-B")
         self.assertEqual(resolve_symbol("gram").canonical, "GRAM")
+        self.assertEqual(resolve_symbol("altın").canonical, "GRAM")
         self.assertEqual(resolve_symbol("dolar").provider_symbol, "USDTRY=X")
         self.assertEqual(resolve_symbol("ons").provider_symbol, "GC=F")
         self.assertEqual(resolve_symbol("aapl").market, "us")
+        # Non-ASCII Turkish words, pure numbers, and money amounts must not resolve as US tickers
+        self.assertIsNone(resolve_symbol("memurlarında"))
+        self.assertIsNone(resolve_symbol("batık"))
+        self.assertIsNone(resolve_symbol("çıkalım"))
+        self.assertIsNone(resolve_symbol("12345"))
+        self.assertIsNone(resolve_symbol("$50k"))
+        self.assertIsNone(resolve_symbol("$1.5m"))
+        self.assertIsNone(resolve_symbol("500tl"))
+        # Explicit syntax & ambiguous group checks
+        self.assertTrue(has_explicit_symbol_syntax("$cbrs"))
+        self.assertFalse(has_explicit_symbol_syntax("$50k"))
+        self.assertTrue(has_explicit_symbol_syntax("THYAO.IS"))
+        self.assertTrue(is_known_symbol("nvda", allow_ambiguous=False))
+        self.assertFalse(is_known_symbol("mavi", allow_ambiguous=False))
+        self.assertTrue(is_known_symbol("mavi", allow_ambiguous=True))
+        self.assertTrue(is_known_symbol("$mavi", allow_ambiguous=False))
+        self.assertFalse(is_known_symbol("ben", allow_ambiguous=True))
+        self.assertFalse(is_known_symbol("baba", allow_ambiguous=True))
 
 
 class TestNLP(unittest.TestCase):
     def test_quotes_and_multi_ticker(self) -> None:
         self.assertEqual(parse_user_text("btc"), QuoteIntent(["btc"]))
+        self.assertEqual(parse_user_text("btc?"), QuoteIntent(["btc"]))
         self.assertEqual(parse_user_text("gram altın"), QuoteIntent(["GRAM"]))
+        self.assertEqual(parse_user_text("gram altın, dolar"), QuoteIntent(["GRAM", "dolar"]))
         self.assertEqual(parse_user_text("dolar kaç tl"), QuoteIntent(["dolar"]))
         self.assertEqual(parse_user_text("btc eth sol"), QuoteIntent(["btc", "eth", "sol"]))
+        self.assertEqual(parse_user_text("btc sp500"), QuoteIntent(["btc", "sp500"]))
+        self.assertEqual(parse_user_text("btc bist100"), QuoteIntent(["btc", "bist100"]))
         self.assertEqual(parse_user_text("thyao, asels, garan"), QuoteIntent(["thyao", "asels", "garan"]))
 
     def test_greetings_and_stop_words(self) -> None:
@@ -63,6 +87,91 @@ class TestNLP(unittest.TestCase):
             parse_user_text("btc 100000"),
             AlertIntent("btc", "auto", 100000.0, note=""),
         )
+        self.assertEqual(
+            parse_user_text("nvda above 150 take profit"),
+            AlertIntent("nvda", "above", 150.0, note="take profit"),
+        )
+        self.assertEqual(
+            parse_user_text("btc > 95000 kar al"),
+            AlertIntent("btc", "above", 95000.0, note="kar al"),
+        )
+        self.assertEqual(
+            parse_user_text("btc 100000 kar al", explicit_alert=True),
+            AlertIntent("btc", "auto", 100000.0, note="kar al"),
+        )
+
+    def test_casual_chat_does_not_false_trigger(self) -> None:
+        # Exact reported regressions + everyday Turkish/English sentences in DM & groups
+        casual_messages = [
+            "memurlarında %80 i batık",
+            "ardanin ratinge bak a.q 2 asist 1 gol takımı ipten aldı",
+            "arda 2 gol attı",
+            "ben 500 lira verdim",
+            "dolar 36 olmuş ya",
+            "saat 8 de buluşalım",
+            "son 10 dk kaldı",
+            "gs 2 0 yendi",
+            "yarın akşam dışarı çıkalım",
+            "ben bugün evdeyim",
+            "dolar bugün çok yükseldi ya",
+            "altın ne olacak acaba",
+            "how are you doing",
+            "https://example.com/btc",
+            "btc\neth",
+            "$50k",
+            "$1.5m",
+            "500tl",
+        ]
+        for msg in casual_messages:
+            self.assertIsNone(parse_user_text(msg, strict_group=False), f"DM misfired on: {msg!r}")
+            self.assertIsNone(parse_user_text(msg, strict_group=True), f"Group misfired on: {msg!r}")
+
+    def test_strict_group_mode_and_mentions(self) -> None:
+        # Unaddressed group chat must ignore greetings, alerts, ambiguous words, and unknown tokens
+        for ignored in [
+            "selam",
+            "günaydın gençler",
+            "memurlarında %80 i batık",
+            "faiz %40 düşerse ekonomi rahatlar",
+            "dolar 45 üstü olursa enflasyon patlar",
+            "btc 95000 üstü kar al",
+            "sol -5%",
+            "mavi",
+            "link",
+            "logo",
+            "ada",
+            "baba",
+            "ben",
+            "net",
+            "geliyorum",
+            "oha",
+        ]:
+            self.assertIsNone(parse_user_text(ignored, strict_group=True), f"Group should ignore: {ignored!r}")
+
+        # Unaddressed group chat still allows clean known-symbol queries and $cashtags
+        self.assertEqual(parse_user_text("btc", strict_group=True), QuoteIntent(["btc"]))
+        self.assertEqual(parse_user_text("thyao", strict_group=True), QuoteIntent(["thyao"]))
+        self.assertEqual(parse_user_text("nvda", strict_group=True), QuoteIntent(["nvda"]))
+        self.assertEqual(parse_user_text("gram altın", strict_group=True), QuoteIntent(["GRAM"]))
+        self.assertEqual(parse_user_text("dolar kaç tl", strict_group=True), QuoteIntent(["dolar"]))
+        self.assertEqual(parse_user_text("mavi fiyat", strict_group=True), QuoteIntent(["mavi"]))
+        self.assertEqual(parse_user_text("btc eth sol", strict_group=True), QuoteIntent(["btc", "eth", "sol"]))
+        self.assertEqual(parse_user_text("$cbrs", strict_group=True), QuoteIntent(["$cbrs"]))
+        self.assertEqual(parse_user_text("$mavi", strict_group=True), QuoteIntent(["$mavi"]))
+
+        # @mention extraction unlocks full DM-level parsing in groups
+        cleaned, mentioned = extract_group_mention("@pandabot btc 95000 üstü kar al", "pandabot")
+        self.assertTrue(mentioned)
+        self.assertEqual(cleaned, "btc 95000 üstü kar al")
+        self.assertEqual(parse_user_text(cleaned, strict_group=False), AlertIntent("btc", "above", 95000.0, note="kar al"))
+
+        cleaned2, mentioned2 = extract_group_mention("@PANDABOT, cbrs", "pandabot")
+        self.assertTrue(mentioned2)
+        self.assertEqual(cleaned2, "cbrs")
+        self.assertEqual(parse_user_text(cleaned2, strict_group=False), QuoteIntent(["cbrs"]))
+
+        _, mentioned3 = extract_group_mention("@pandabot_other btc", "pandabot")
+        self.assertFalse(mentioned3)
 
 
 class TestIndicatorsAndAlerts(unittest.TestCase):

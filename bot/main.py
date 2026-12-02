@@ -247,6 +247,8 @@ async def run() -> None:
         token=settings.telegram_bot_token,
         default=DefaultBotProperties(parse_mode=ParseMode.HTML),
     )
+    me = await bot.get_me()
+    bot_username = me.username or ""
     await bot.set_my_commands(BOT_COMMANDS)
 
     dp = Dispatcher()
@@ -258,6 +260,7 @@ async def run() -> None:
             settings.allowed_chat_id_set,
             tz_name=settings.tz,
             enable_bist=settings.enable_bist,
+            bot_username=bot_username,
         )
     )
 

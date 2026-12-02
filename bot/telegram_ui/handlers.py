@@ -60,6 +60,17 @@ class OwnerOnlyMiddleware(BaseMiddleware):
         return await handler(event, data)
 
 
+def extract_group_mention(text: str, bot_username: str) -> tuple[str, bool]:
+    """Strip an explicit @bot_username mention from a group message if present."""
+    if not bot_username:
+        return text.strip(), False
+    pattern = re.compile(rf"(?i)(?:^|\s)@{re.escape(bot_username)}(?:[\s,:;]+|$)")
+    if not pattern.search(text):
+        return text.strip(), False
+    cleaned = pattern.sub(" ", text).strip()
+    return cleaned, True
+
+
 def build_router(
     db: Database,
     prices: PriceService,
@@ -67,42 +78,59 @@ def build_router(
     allowed_chat_ids: set[int],
     tz_name: str = "UTC",
     enable_bist: bool = True,
+    bot_username: str = "",
 ) -> Router:
     router = Router()
     mw = OwnerOnlyMiddleware(allowed_chat_ids)
     router.message.middleware(mw)
     router.callback_query.middleware(mw)
 
-    async def _send_single_quote(message: Message, raw_symbol: str, with_tech: bool = False) -> None:
+    async def _send_single_quote(
+        message: Message,
+        raw_symbol: str,
+        with_tech: bool = False,
+        silent_not_found: bool = False,
+    ) -> None:
         s = await db.get_settings(message.chat.id)
         lang = s.language
         quote = await prices.get_quote(raw_symbol)
         if not quote:
-            await message.answer(t(lang, "not_found_single", sym=html.escape(raw_symbol)))
+            if not silent_not_found:
+                await message.answer(t(lang, "not_found_single", sym=html.escape(raw_symbol)))
             return
         tech = await prices.get_technicals(quote.symbol, s.sensitivity) if with_tech else None
         await message.answer(format_quote(quote, tech, lang=lang))
 
-    async def _send_multi_quotes(message: Message, raw_symbols: list[str]) -> None:
+    async def _send_multi_quotes(
+        message: Message,
+        raw_symbols: list[str],
+        silent_not_found: bool = False,
+    ) -> None:
         s = await db.get_settings(message.chat.id)
         lang = s.language
         results = await asyncio.gather(*(prices.get_quote(sym) for sym in raw_symbols))
         found = [q for q in results if q is not None]
         missing = [sym for sym, q in zip(raw_symbols, results) if q is None]
         if not found:
-            await message.answer(t(lang, "not_found_any"))
+            if not silent_not_found:
+                await message.answer(t(lang, "not_found_any"))
             return
         if len(found) == 1 and not missing:
             await _send_single_quote(message, found[0].symbol, with_tech=False)
             return
         await message.answer(format_multi_quotes(found, missing, lang=lang))
 
-    async def _create_alert_from_intent(message: Message, intent: AlertIntent) -> None:
+    async def _create_alert_from_intent(
+        message: Message,
+        intent: AlertIntent,
+        silent_not_found: bool = False,
+    ) -> None:
         s = await db.get_settings(message.chat.id)
         lang = s.language
         quote = await prices.get_quote(intent.raw_symbol)
         if not quote:
-            await message.answer(t(lang, "not_found_single", sym=html.escape(intent.raw_symbol)))
+            if not silent_not_found:
+                await message.answer(t(lang, "not_found_single", sym=html.escape(intent.raw_symbol)))
             return
         cond = intent.condition
         if cond == "auto":
@@ -179,7 +207,7 @@ def build_router(
         if len(parts) < 2:
             await message.answer("Example: <code>btc above 95000 take profit</code>")
             return
-        intent = parse_user_text(parts[1])
+        intent = parse_user_text(parts[1], explicit_alert=True)
         if not isinstance(intent, AlertIntent):
             await message.answer("Example: <code>btc above 95000</code>")
             return
@@ -292,37 +320,62 @@ def build_router(
         else:
             await cb.answer(t(s.language, "saved"))
 
-    # --- Minimal Bottom Menu Handlers ---
-    @router.message(F.text.in_(ALL_RADAR_BTNS))
+    # --- Minimal Bottom Menu Handlers (private chats only) ---
+    @router.message(F.chat.type == "private", F.text.in_(ALL_RADAR_BTNS))
     async def btn_radar(message: Message) -> None:
         await cmd_anomaly_radar(message)
 
-    @router.message(F.text.in_(ALL_BRIEF_BTNS))
+    @router.message(F.chat.type == "private", F.text.in_(ALL_BRIEF_BTNS))
     async def btn_brief(message: Message) -> None:
         await cmd_briefing(message)
 
-    @router.message(F.text.in_(ALL_ALERTS_BTNS))
+    @router.message(F.chat.type == "private", F.text.in_(ALL_ALERTS_BTNS))
     async def btn_alerts(message: Message) -> None:
         await cmd_alerts(message)
 
-    @router.message(F.text.in_(ALL_SETTINGS_BTNS))
+    @router.message(F.chat.type == "private", F.text.in_(ALL_SETTINGS_BTNS))
     async def btn_settings(message: Message) -> None:
         await cmd_settings(message)
 
     # --- Free-text Smart Handler ---
     @router.message(F.text)
     async def on_free_text(message: Message) -> None:
-        intent = parse_user_text(message.text or "")
+        text = (message.text or "").strip()
+        if not text:
+            return
+
+        is_group = message.chat.type != "private"
+        mentioned = False
+        if is_group:
+            text, mentioned = extract_group_mention(text, bot_username)
+            if mentioned and not text:
+                s = await db.get_settings(message.chat.id)
+                await message.answer(t(s.language, "help_text"))
+                return
+
+        strict_group = is_group and not mentioned
+        silent_not_found = is_group and not mentioned
+
+        intent = parse_user_text(text, strict_group=strict_group)
         if isinstance(intent, GreetingIntent):
             s = await db.get_settings(message.chat.id)
-            kb = main_reply_keyboard(s.language) if message.chat.type == "private" else None
+            kb = main_reply_keyboard(s.language) if not is_group else None
             await message.answer(t(s.language, "help_text"), reply_markup=kb)
         elif isinstance(intent, QuoteIntent):
             if len(intent.raw_symbols) == 1:
-                await _send_single_quote(message, intent.raw_symbols[0], with_tech=False)
+                await _send_single_quote(
+                    message,
+                    intent.raw_symbols[0],
+                    with_tech=False,
+                    silent_not_found=silent_not_found,
+                )
             else:
-                await _send_multi_quotes(message, intent.raw_symbols)
+                await _send_multi_quotes(
+                    message,
+                    intent.raw_symbols,
+                    silent_not_found=silent_not_found,
+                )
         elif isinstance(intent, AlertIntent):
-            await _create_alert_from_intent(message, intent)
+            await _create_alert_from_intent(message, intent, silent_not_found=silent_not_found)
 
     return router
